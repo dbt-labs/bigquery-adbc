@@ -108,6 +108,7 @@ func TestStringToTable(t *testing.T) {
 		defaultProject = "default-proj"
 		defaultDataset = "default-ds"
 	)
+	cnxn := &connectionImpl{catalog: defaultProject, dbSchema: defaultDataset, client: &bigquery.Client{}}
 
 	t.Run("valid formats", func(t *testing.T) {
 		for _, tc := range []struct {
@@ -152,7 +153,7 @@ func TestStringToTable(t *testing.T) {
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				tbl, err := stringToTable(defaultProject, defaultDataset, tc.input)
+				tbl, err := stringToTable(cnxn, tc.input)
 				require.NoError(t, err)
 				require.Equal(t, tc.wantProject, tbl.ProjectID)
 				require.Equal(t, tc.wantDataset, tbl.DatasetID)
@@ -171,7 +172,7 @@ func TestStringToTable(t *testing.T) {
 			"a.b.",
 		} {
 			t.Run(input, func(t *testing.T) {
-				_, err := stringToTable(defaultProject, defaultDataset, input)
+				_, err := stringToTable(cnxn, input)
 				var adbcErr adbc.Error
 				require.ErrorAs(t, err, &adbcErr)
 				require.Equal(t, adbc.StatusInvalidArgument, adbcErr.Code)

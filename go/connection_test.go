@@ -607,9 +607,9 @@ func TestNewClientImpersonationForwardsBaseCredentials(t *testing.T) {
 		defer testutil.CheckedCloseWithContext(t, c, context.Background())
 
 		require.NotNil(t, c.client)
-		// TokenSource + QuotaProject + UserAgent = 3 storage options
+		// TokenSource + QuotaProject + Scopes + UserAgent = 4 storage options
 		storageOpts := c.getStorageAuthOptions()
-		require.Len(t, storageOpts, 3)
+		require.Len(t, storageOpts, 4)
 
 		// Verify defensive cloning prevents external mutation of stored options
 		storageOpts[0] = nil
@@ -669,7 +669,7 @@ func TestStorageWriteBulkIngestPropagatesAuthOptions(t *testing.T) {
 					c.impersonateTargetPrincipal = "target@test-project.iam.gserviceaccount.com"
 					c.impersonateScopes = []string{"https://www.googleapis.com/auth/cloud-platform"}
 				},
-				expectedLen: 2, // WithTokenSource + WithUserAgent
+				expectedLen: 3, // WithTokenSource + WithScopes + WithUserAgent
 			},
 			{
 				name: "anonymous_with_storage_endpoint",

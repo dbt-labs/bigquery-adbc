@@ -70,6 +70,10 @@ type statement struct {
 	execution *statementExecution
 	// Query and bulk-ingest paths wait for each job before submitting the next.
 	activeJob *jobCancellation
+
+	// Wrap failed-query errors with a link to the BigQuery web console job.
+	// Currently option-storage only; see FINDINGS for the TODO.
+	linkFailedJob bool
 }
 
 func (st *statement) GetOptionBytes(ctx context.Context, key string) ([]byte, error) {
@@ -166,6 +170,8 @@ func (st *statement) GetOption(ctx context.Context, key string) (string, error) 
 			return "", err
 		}
 		return string(encoded), nil
+	case OptionBoolQueryLinkFailedJob:
+		return strconv.FormatBool(st.linkFailedJob), nil
 	case OptionBulkIngestMethod:
 		// If set at statement level, return that; otherwise fall back to connection
 		if st.bulkIngestMethod != "" {
@@ -340,6 +346,12 @@ func (st *statement) SetOption(ctx context.Context, key string, v string) error 
 			}
 		}
 		st.queryConfig.Labels = labels
+	case OptionBoolQueryLinkFailedJob:
+		val, err := strconv.ParseBool(v)
+		if err != nil {
+			return err
+		}
+		st.linkFailedJob = val
 	case OptionBulkIngestMethod:
 		if v != OptionValueBulkIngestMethodLoad &&
 			v != OptionValueBulkIngestMethodStorageWrite {

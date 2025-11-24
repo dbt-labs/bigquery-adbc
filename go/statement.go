@@ -101,6 +101,22 @@ type statement struct {
 	ingestPath          string
 	ingestFileDelimiter string
 	explicitSchema      []*bigquery.FieldSchema
+
+	// Python-models: Dataproc job submission / batch submission / GCS write.
+	dataprocRegion         string
+	dataprocProject        string
+	dataprocPoolingTimeout int
+
+	createBatchReqParent   string
+	createBatchReqBatchYML string
+	createBatchReqBatchId  string
+
+	submitJobReqClusterName string
+	submitJobReqGCSPath     string
+
+	writeGCSBucket     string
+	writeGCSObjectName string
+	writeGCSContent    string
 }
 
 func (st *statement) GetOptionBytes(ctx context.Context, key string) ([]byte, error) {
@@ -224,6 +240,26 @@ func (st *statement) GetOption(ctx context.Context, key string) (string, error) 
 		return st.ingestFileDelimiter, nil
 	case OptionStringIngestPath:
 		return st.ingestPath, nil
+	case OptionStringDataprocReqRegion:
+		return st.dataprocRegion, nil
+	case OptionStringDataprocReqProject:
+		return st.dataprocProject, nil
+	case OptionStringCreateBatchReqParent:
+		return st.createBatchReqParent, nil
+	case OptionStringCreateBatchReqBatchYML:
+		return st.createBatchReqBatchYML, nil
+	case OptionStringCreateBatchReqBatchId:
+		return st.createBatchReqBatchId, nil
+	case OptionStringDataprocSubmitJobReqClusterName:
+		return st.submitJobReqClusterName, nil
+	case OptionStringDataprocSubmitJobReqGCSPath:
+		return st.submitJobReqGCSPath, nil
+	case OptionStringWriteGCSBucket:
+		return st.writeGCSBucket, nil
+	case OptionStringWriteGCSObjectName:
+		return st.writeGCSObjectName, nil
+	case OptionStringWriteGCSContent:
+		return st.writeGCSContent, nil
 	case OptionBulkIngestMethod:
 		// If set at statement level, return that; otherwise fall back to connection
 		if st.bulkIngestMethod != "" {
@@ -260,6 +296,8 @@ func (st *statement) GetOptionInt(ctx context.Context, key string) (int64, error
 		return int64(st.resultRecordBufferSize), nil
 	case OptionQueryPrefetchConcurrency:
 		return int64(st.prefetchConcurrency), nil
+	case OptionIntDataprocReqPoolingTimeout:
+		return int64(st.dataprocPoolingTimeout), nil
 	default:
 		val, err := st.cnxn.GetOptionInt(ctx, key)
 		if err == nil {
@@ -428,6 +466,26 @@ func (st *statement) SetOption(ctx context.Context, key string, v string) error 
 		st.ingestPath = v
 	case OptionStringIngestFileDelimiter:
 		st.ingestFileDelimiter = v
+	case OptionStringDataprocReqRegion:
+		st.dataprocRegion = v
+	case OptionStringDataprocReqProject:
+		st.dataprocProject = v
+	case OptionStringCreateBatchReqParent:
+		st.createBatchReqParent = v
+	case OptionStringCreateBatchReqBatchYML:
+		st.createBatchReqBatchYML = v
+	case OptionStringCreateBatchReqBatchId:
+		st.createBatchReqBatchId = v
+	case OptionStringDataprocSubmitJobReqClusterName:
+		st.submitJobReqClusterName = v
+	case OptionStringDataprocSubmitJobReqGCSPath:
+		st.submitJobReqGCSPath = v
+	case OptionStringWriteGCSBucket:
+		st.writeGCSBucket = v
+	case OptionStringWriteGCSObjectName:
+		st.writeGCSObjectName = v
+	case OptionStringWriteGCSContent:
+		st.writeGCSContent = v
 	case OptionStringIngestSchema:
 		// String-encoded schema for compatibility; prefer SetOptionBytes.
 		return st.loadExplicitSchema(ctx, []byte(v))
@@ -477,6 +535,9 @@ func (st *statement) SetOptionInt(ctx context.Context, key string, value int64) 
 	case OptionQueryPrefetchConcurrency:
 		st.prefetchConcurrency = int(value)
 		return nil
+	case OptionIntDataprocReqPoolingTimeout:
+		st.dataprocPoolingTimeout = int(value)
+		return nil
 	default:
 		return adbc.Error{
 			Code: adbc.StatusNotImplemented,
@@ -511,6 +572,18 @@ func (st *statement) ExecuteQuery(ctx context.Context) (array.RecordReader, int6
 		return nil, n, err
 	} else if st.ingestPath != "" {
 		rdr, n, err := st.executeCSVIngest(ctx)
+		st.endExecution(execution)
+		return rdr, n, err
+	} else if st.createBatchReqParent != "" {
+		rdr, n, err := st.executeDataprocCreateBatch(ctx)
+		st.endExecution(execution)
+		return rdr, n, err
+	} else if st.submitJobReqClusterName != "" {
+		rdr, n, err := st.executeSubmitJobAsOperation(ctx)
+		st.endExecution(execution)
+		return rdr, n, err
+	} else if st.writeGCSBucket != "" {
+		rdr, n, err := st.writeToGCS(ctx)
 		st.endExecution(execution)
 		return rdr, n, err
 	} else if st.copyTableSource != "" {

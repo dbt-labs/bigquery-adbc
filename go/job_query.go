@@ -253,7 +253,13 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 		// iter.TotalRows == 0 (this is valid as per the API: the field is not
 		// _necessarily_ populated until after a call to Next). Finally we use
 		// job statistics instead
-		if mayReturnResults {
+		useStorageApiDisabledClient, _ := ctx.Value(ContextKeyUseStorageApiDisabledClient).(bool)
+		if mayReturnResults && useStorageApiDisabledClient {
+			// The Storage Read API returns nulls for pseudo-columns like
+			// _PARTITIONDATE, so page rows through the REST API instead.
+			arrowIterator = newRowBasedArrowIterator(iter, st.cnxn.Alloc)
+			totalRows = int64(iter.TotalRows)
+		} else if mayReturnResults {
 			if arrowIterator, err = iter.ArrowIterator(); err != nil {
 				if stats.StatementType == "SCRIPT" && err.Error() == "failed to resolve table for script job: no child jobs found" {
 					// Script job with no results

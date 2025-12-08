@@ -107,6 +107,12 @@ type connectionImpl struct {
 
 	client             *bigquery.Client
 	storageAuthOptions []option.ClientOption
+	// clientStorageApiDisabled is a parallel client that does NOT have the
+	// Storage Read API enabled. Used when a statement requests
+	// OptionBoolUseStorageApiDisabledClient, since the Storage API returns
+	// nulls for pseudo-columns like _PARTITIONDATE/_PARTITIONTIME.
+	// Initialized lazily on first use.
+	clientStorageApiDisabled *bigquery.Client
 }
 
 func (c *connectionImpl) GetCatalogs(ctx context.Context, catalogFilter *string) ([]string, error) {
@@ -567,11 +573,18 @@ func (c *connectionImpl) Rollback(ctx context.Context) error {
 
 // Close closes this connection and releases any associated resources.
 func (c *connectionImpl) Close(ctx context.Context) error {
-	err := c.client.Close()
-	if err != nil {
-		return errToAdbcErr(adbc.StatusIO, err, "close client")
+	var firstErr error
+	if c.client != nil {
+		if err := c.client.Close(); err != nil {
+			firstErr = errToAdbcErr(adbc.StatusIO, err, "close client")
+		}
 	}
-	return nil
+	if c.clientStorageApiDisabled != nil {
+		if err := c.clientStorageApiDisabled.Close(); err != nil && firstErr == nil {
+			firstErr = errToAdbcErr(adbc.StatusIO, err, "close storage-api-disabled client")
+		}
+	}
+	return firstErr
 }
 
 // Metadata methods
@@ -910,18 +923,16 @@ func (c *connectionImpl) SetOptionInt(ctx context.Context, key string, value int
 	}
 }
 
-func (c *connectionImpl) newClient(ctx context.Context) error {
-	if c.catalog == "" {
-		return adbc.Error{
-			Code: adbc.StatusInvalidArgument,
-			Msg:  "[bq] ProjectID is empty",
-		}
-	}
-
+// authOptions builds the slice of google.golang.org/api/option client
+// options reflecting the connection's configured auth type and
+// impersonation/quota settings. Exposed so auxiliary clients (secondary
+// BigQuery client without Storage Read API, Dataproc, GCS, …) can be
+// created with the same credentials.
+func (c *connectionImpl) authOptions(ctx context.Context) ([]option.ClientOption, error) {
 	authOptions := []option.ClientOption{}
 
 	if c.accessToken != "" && c.authType != OptionValueAuthTypeAccessToken && c.authType != OptionValueAuthTypeTemporaryAccessToken {
-		return adbc.Error{
+		return nil, adbc.Error{
 			Code: adbc.StatusInvalidArgument,
 			Msg:  fmt.Sprintf("[bq] `%s` requires `%s=%s`", OptionAuthAccessToken, OptionAuthType, OptionValueAuthTypeAccessToken),
 		}
@@ -931,40 +942,40 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 	switch c.authType {
 	case OptionValueAuthTypeJSONCredentialFile:
 		if strings.TrimSpace(c.credentials) == "" {
-			return adbc.Error{
+			return nil, adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionAuthCredentials),
 			}
 		}
 		if strings.HasPrefix(strings.TrimSpace(c.credentials), "{") {
-			return adbc.Error{
+			return nil, adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  "[bq] credential file path appears to be inline JSON; use json_credential_string auth type",
 			}
 		}
 		if strings.ContainsAny(c.credentials, "\r\n") {
-			return adbc.Error{
+			return nil, adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  "[bq] credential file path must be a single-line file path",
 			}
 		}
 		data, err := readCredentialFile(c.credentials)
 		if err != nil {
-			return adbc.Error{
+			return nil, adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  fmt.Sprintf("[bq] failed to read credential file: %s", err.Error()),
 			}
 		}
 		detected, err := detectCredentialTypeFromJSON(data)
 		if err != nil {
-			return adbc.Error{
+			return nil, adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  fmt.Sprintf("[bq] failed to detect credential type from file %q: %s", c.credentials, err.Error()),
 			}
 		}
 		credType := c.credentialsType
 		if credType != "" && detected != credType {
-			return adbc.Error{
+			return nil, adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  fmt.Sprintf("[bq] credential file %q has type %q, expected %q", c.credentials, detected, credType),
 			}
@@ -977,21 +988,21 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 		authOptions = append(authOptions, option.WithAuthCredentialsJSON(credType, data))
 	case OptionValueAuthTypeJSONCredentialString:
 		if strings.TrimSpace(c.credentials) == "" {
-			return adbc.Error{
+			return nil, adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionAuthCredentials),
 			}
 		}
 		detected, err := detectCredentialTypeFromJSON([]byte(c.credentials))
 		if err != nil {
-			return adbc.Error{
+			return nil, adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  fmt.Sprintf("[bq] failed to detect credential type from JSON: %s", err.Error()),
 			}
 		}
 		credType := c.credentialsType
 		if credType != "" && detected != credType {
-			return adbc.Error{
+			return nil, adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  fmt.Sprintf("[bq] credential JSON has type %q, expected %q", detected, credType),
 			}
@@ -1004,19 +1015,19 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 		authOptions = append(authOptions, option.WithAuthCredentialsJSON(credType, []byte(c.credentials)))
 	case OptionValueAuthTypeUserAuthentication:
 		if c.clientID == "" {
-			return adbc.Error{
+			return nil, adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionAuthClientID),
 			}
 		}
 		if c.clientSecret == "" {
-			return adbc.Error{
+			return nil, adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionAuthClientSecret),
 			}
 		}
 		if c.refreshToken == "" {
-			return adbc.Error{
+			return nil, adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionAuthRefreshToken),
 			}
@@ -1032,14 +1043,14 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 		authOptions = append(authOptions, option.WithTokenSource(c))
 	case OptionValueAuthTypeAccessToken:
 		if c.accessToken == "" {
-			return adbc.Error{
+			return nil, adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionAuthAccessToken),
 			}
 		}
 		// Impersonation below replaces the base credential with ADC, which would drop this token.
 		if c.hasImpersonationOptions() {
-			return adbc.Error{
+			return nil, adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  fmt.Sprintf("[bq] `%s` cannot be combined with impersonation", OptionAuthAccessToken),
 			}
@@ -1048,7 +1059,7 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 		authOptions = append(authOptions, option.WithTokenSource(oauth2.StaticTokenSource(&oauth2.Token{AccessToken: c.accessToken})))
 	case OptionValueAuthTypeTemporaryAccessToken:
 		if c.accessToken == "" {
-			return adbc.Error{
+			return nil, adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionStringAuthAccessToken),
 			}
@@ -1066,7 +1077,7 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 		// No additional options needed - ADC is used by default
 	case OptionValueAuthTypeAnonymous:
 		if c.hasImpersonationOptions() {
-			return adbc.Error{
+			return nil, adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  "[bq] service account impersonation cannot be used with anonymous authentication",
 			}
@@ -1074,7 +1085,7 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 		c.Logger.Debug("Using anonymous authentication")
 		authOptions = append(authOptions, option.WithoutAuthentication())
 	default:
-		return adbc.Error{
+		return nil, adbc.Error{
 			Code: adbc.StatusInvalidArgument,
 			Msg:  fmt.Sprintf("[bq] unknown auth type: %s", c.authType),
 		}
@@ -1083,7 +1094,7 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 	// Then, apply impersonation if configured (as a credential transformation layer)
 	if c.hasImpersonationOptions() {
 		if c.impersonateTargetPrincipal == "" {
-			return adbc.Error{
+			return nil, adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty for impersonation", OptionImpersonateTargetPrincipal),
 			}
@@ -1093,7 +1104,7 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 		impOpts := c.impersonationAuthOptions(authOptions)
 		tokenSource, err := impersonate.CredentialsTokenSource(ctx, impCfg, impOpts...)
 		if err != nil {
-			return errToAdbcErr(adbc.StatusInvalidArgument, err, "create impersonated token source")
+			return nil, errToAdbcErr(adbc.StatusInvalidArgument, err, "create impersonated token source")
 		}
 		// Replace any existing token source with the impersonated one
 		authOptions = []option.ClientOption{option.WithTokenSource(tokenSource)}
@@ -1102,6 +1113,22 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 	// Set quota project id after impersonation so it applies to BigQuery and Storage clients alike
 	if c.quotaProject != "" {
 		authOptions = append(authOptions, option.WithQuotaProject(c.quotaProject))
+	}
+
+	return authOptions, nil
+}
+
+func (c *connectionImpl) newClient(ctx context.Context) error {
+	if c.catalog == "" {
+		return adbc.Error{
+			Code: adbc.StatusInvalidArgument,
+			Msg:  "[bq] ProjectID is empty",
+		}
+	}
+
+	authOptions, err := c.authOptions(ctx)
+	if err != nil {
+		return err
 	}
 
 	// Add custom endpoint if specified for BigQuery API client
@@ -1140,6 +1167,32 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 	c.storageAuthOptions = storageAuthOptions
 	c.catalog = client.Project()
 	return nil
+}
+
+// getOrCreateStorageApiDisabledClient lazily constructs (and caches) a
+// BigQuery client that has NOT had its Storage Read API enabled. Required by
+// queries that select pseudo-columns like _PARTITIONDATE/_PARTITIONTIME,
+// which return null over the Storage Read API.
+func (c *connectionImpl) getOrCreateStorageApiDisabledClient(ctx context.Context) (*bigquery.Client, error) {
+	if c.clientStorageApiDisabled != nil {
+		return c.clientStorageApiDisabled, nil
+	}
+	authOptions, err := c.authOptions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if c.endpoint != "" {
+		authOptions = append(authOptions, option.WithEndpoint(c.endpoint))
+	}
+	client, err := bigquery.NewClient(ctx, c.catalog, authOptions...)
+	if err != nil {
+		return nil, errToAdbcErr(adbc.StatusIO, err, "create non-storage-api client")
+	}
+	if c.location != "" {
+		client.Location = c.location
+	}
+	c.clientStorageApiDisabled = client
+	return client, nil
 }
 
 func (c *connectionImpl) getStorageAuthOptions() []option.ClientOption {

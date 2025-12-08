@@ -18,6 +18,7 @@ go 1.27.5
 
 require (
 	cloud.google.com/go v0.123.0
+	cloud.google.com/go/aiplatform v1.127.1
 	cloud.google.com/go/auth v0.24.5
 	cloud.google.com/go/bigquery v1.86.4
 	cloud.google.com/go/dataproc/v2 v2.29.0

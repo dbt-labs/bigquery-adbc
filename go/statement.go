@@ -117,6 +117,15 @@ type statement struct {
 	writeGCSBucket     string
 	writeGCSObjectName string
 	writeGCSContent    string
+
+	createNotebookExecuteJobGscPath       string
+	createNotebookExecuteJobModelFileName string
+	createNotebookExecuteJobModelName     string
+	createNotebookExecuteJobGCSBucket     string
+	createNotebookExecuteJobTemplateId    string
+	createNotebookExecuteJobParent        string
+	createNotebookExecuteJobProject       string
+	createNotebookExecuteJobRegion        string
 }
 
 func (st *statement) GetOptionBytes(ctx context.Context, key string) ([]byte, error) {
@@ -260,6 +269,22 @@ func (st *statement) GetOption(ctx context.Context, key string) (string, error) 
 		return st.writeGCSObjectName, nil
 	case OptionStringWriteGCSContent:
 		return st.writeGCSContent, nil
+	case OptionStringNotebookExecuteJobGscPath:
+		return st.createNotebookExecuteJobGscPath, nil
+	case OptionStringNotebookExecuteJobModelFileName:
+		return st.createNotebookExecuteJobModelFileName, nil
+	case OptionStringNotebookExecuteJobModelName:
+		return st.createNotebookExecuteJobModelName, nil
+	case OptionStringNotebookExecuteJobGscBucket:
+		return st.createNotebookExecuteJobGCSBucket, nil
+	case OptionStringNotebookExecuteJobTemplateId:
+		return st.createNotebookExecuteJobTemplateId, nil
+	case OptionStringNotebookExecuteJobParent:
+		return st.createNotebookExecuteJobParent, nil
+	case OptionStringNotebookExecuteJobProject:
+		return st.createNotebookExecuteJobProject, nil
+	case OptionStringNotebookExecuteJobRegion:
+		return st.createNotebookExecuteJobRegion, nil
 	case OptionBulkIngestMethod:
 		// If set at statement level, return that; otherwise fall back to connection
 		if st.bulkIngestMethod != "" {
@@ -486,6 +511,22 @@ func (st *statement) SetOption(ctx context.Context, key string, v string) error 
 		st.writeGCSObjectName = v
 	case OptionStringWriteGCSContent:
 		st.writeGCSContent = v
+	case OptionStringNotebookExecuteJobGscPath:
+		st.createNotebookExecuteJobGscPath = v
+	case OptionStringNotebookExecuteJobModelFileName:
+		st.createNotebookExecuteJobModelFileName = v
+	case OptionStringNotebookExecuteJobModelName:
+		st.createNotebookExecuteJobModelName = v
+	case OptionStringNotebookExecuteJobGscBucket:
+		st.createNotebookExecuteJobGCSBucket = v
+	case OptionStringNotebookExecuteJobTemplateId:
+		st.createNotebookExecuteJobTemplateId = v
+	case OptionStringNotebookExecuteJobParent:
+		st.createNotebookExecuteJobParent = v
+	case OptionStringNotebookExecuteJobProject:
+		st.createNotebookExecuteJobProject = v
+	case OptionStringNotebookExecuteJobRegion:
+		st.createNotebookExecuteJobRegion = v
 	case OptionStringIngestSchema:
 		// String-encoded schema for compatibility; prefer SetOptionBytes.
 		return st.loadExplicitSchema(ctx, []byte(v))
@@ -580,6 +621,10 @@ func (st *statement) ExecuteQuery(ctx context.Context) (array.RecordReader, int6
 		return rdr, n, err
 	} else if st.submitJobReqClusterName != "" {
 		rdr, n, err := st.executeSubmitJobAsOperation(ctx)
+		st.endExecution(execution)
+		return rdr, n, err
+	} else if st.createNotebookExecuteJobParent != "" {
+		rdr, n, err := st.executeCreateNotebookExecutionJob(ctx)
 		st.endExecution(execution)
 		return rdr, n, err
 	} else if st.writeGCSBucket != "" {

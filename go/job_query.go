@@ -221,7 +221,7 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 	if !mayReturnResults && statsOk {
 		arrowIterator = emptyArrowIterator{stats.Schema}
 		totalRows = stats.NumDMLAffectedRows
-	} else if mayReturnResults && readRowsFastPath {
+	} else if mayReturnResults && readRowsFastPath && client.StorageReadClient() != nil {
 		driverbase.DebugAssert(statsOk, "stats should be available if mayReturnResults is true")
 		arrowIterator, err = newReadRowsArrowIterator(ctx, client, job, stats.Schema)
 		if err != nil && (stats.StatementType != "SCRIPT" || !errors.Is(err, io.EOF)) {
@@ -229,6 +229,8 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 		}
 		// We don't know total rows on this path.
 	}
+	// A client without Storage Read, as with use_storage_api_disabled_client,
+	// skips the default stream and reads through job.Read.
 	if arrowIterator == nil {
 		// A script can end its default stream before returning a schema. Use the
 		// SDK to resolve its results, including the no-results case handled below.
@@ -250,7 +252,13 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 		// iter.TotalRows == 0 (this is valid as per the API: the field is not
 		// _necessarily_ populated until after a call to Next). Finally we use
 		// job statistics instead
-		if mayReturnResults {
+		useStorageApiDisabledClient, _ := ctx.Value(ContextKeyUseStorageApiDisabledClient).(bool)
+		if mayReturnResults && useStorageApiDisabledClient {
+			// The Storage Read API returns nulls for pseudo-columns like
+			// _PARTITIONDATE, so page rows through the REST API instead.
+			arrowIterator = newRowBasedArrowIterator(iter, st.cnxn.Alloc)
+			totalRows = int64(iter.TotalRows)
+		} else if mayReturnResults {
 			if arrowIterator, err = iter.ArrowIterator(); err != nil {
 				if stats.StatementType == "SCRIPT" && err.Error() == "failed to resolve table for script job: no child jobs found" {
 					// Script job with no results

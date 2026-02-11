@@ -96,6 +96,8 @@ type statement struct {
 	// JSON-encoded {column: [tag_id, ...]}. Combined with the above,
 	// controls which columns get which BigQuery policy tags.
 	updateTableColumnsPolicyTags string
+	// Table-level description to set on the destination table.
+	tableDescription string
 }
 
 func (st *statement) GetOptionBytes(ctx context.Context, key string) ([]byte, error) {
@@ -206,6 +208,8 @@ func (st *statement) GetOption(ctx context.Context, key string) (string, error) 
 		return st.updateTableColumnsDescription, nil
 	case OptionJsonUpdateTableColumnsPolicyTags:
 		return st.updateTableColumnsPolicyTags, nil
+	case OptionStringUpdateTableDescriptionValue:
+		return st.tableDescription, nil
 	case OptionBulkIngestMethod:
 		// If set at statement level, return that; otherwise fall back to connection
 		if st.bulkIngestMethod != "" {
@@ -409,6 +413,8 @@ func (st *statement) SetOption(ctx context.Context, key string, v string) error 
 		st.updateTableColumnsDescription = v
 	case OptionJsonUpdateTableColumnsPolicyTags:
 		st.updateTableColumnsPolicyTags = v
+	case OptionStringUpdateTableDescriptionValue:
+		st.tableDescription = v
 	case OptionBulkIngestMethod:
 		if v != OptionValueBulkIngestMethodLoad &&
 			v != OptionValueBulkIngestMethodStorageWrite {
@@ -522,6 +528,10 @@ func (st *statement) ExecuteQuery(ctx context.Context) (array.RecordReader, int6
 		return rdr, n, err
 	} else if st.updateTableColumnsDescription != "" || st.updateTableColumnsPolicyTags != "" {
 		rdr, n, err := st.executeUpdateTableColumnsMetadata(ctx)
+		st.endExecution(execution)
+		return rdr, n, err
+	} else if st.tableDescription != "" {
+		rdr, n, err := st.executeUpdateTableDescription(ctx)
 		st.endExecution(execution)
 		return rdr, n, err
 	} else if st.queryConfig.Q == "" {

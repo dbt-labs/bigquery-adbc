@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"slices"
 	"strings"
 
@@ -36,6 +37,7 @@ import (
 	"github.com/googleapis/gax-go/v2"
 	"github.com/googleapis/gax-go/v2/apierror"
 	bq "google.golang.org/api/bigquery/v2"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/iterator"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -139,6 +141,11 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 	if job == nil {
 		// we may already have a job if the fast path was attempted above
 		job, err = query.Run(ctx)
+		// A 409 means an earlier attempt of this insert already created the
+		// job. The job ID is unique to this execution, so attach to it.
+		if apiErr, ok := errors.AsType[*googleapi.Error](err); ok && apiErr.Code == http.StatusConflict {
+			job, err = client.JobFromIDLocation(ctx, query.JobID, query.Location)
+		}
 		if err != nil {
 			return nil, nil, "", -1, errToAdbcErr(adbc.StatusInternal, err, "run query")
 		}

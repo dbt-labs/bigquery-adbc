@@ -1177,6 +1177,13 @@ func (c *connectionImpl) authOptions(ctx context.Context) ([]option.ClientOption
 	return authOptions, nil
 }
 
+// withBigQueryRESTEndpoint overwrites the BigQuery SDK's own default
+// endpoint with a custom one, appending the REST API's base path so the
+// override still routes somewhere real.
+func withBigQueryRESTEndpoint(endpoint string) option.ClientOption {
+	return option.WithEndpoint(endpoint + "bigquery/v2/")
+}
+
 func (c *connectionImpl) newClient(ctx context.Context) error {
 	if c.catalog == "" {
 		return adbc.Error{
@@ -1192,7 +1199,7 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 
 	bigQueryAuthOptions := authOptions
 	if c.endpoint != "" {
-		bigQueryAuthOptions = append(bigQueryAuthOptions, option.WithEndpoint(c.endpoint))
+		bigQueryAuthOptions = append(bigQueryAuthOptions, withBigQueryRESTEndpoint(c.endpoint))
 	}
 
 	driverUserAgent := stringToCustomUserAgent(c.customUserAgent)
@@ -1253,7 +1260,7 @@ func (c *connectionImpl) getOrCreateStorageApiDisabledClient(ctx context.Context
 		return nil, err
 	}
 	if c.endpoint != "" {
-		authOptions = append(authOptions, option.WithEndpoint(c.endpoint))
+		authOptions = append(authOptions, withBigQueryRESTEndpoint(c.endpoint))
 	}
 	client, err := bigquery.NewClient(ctx, c.catalog, authOptions...)
 	if err != nil {

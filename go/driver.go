@@ -287,6 +287,13 @@ const (
 	// without getting their metadata. Tables in a user's hidden datasets are
 	// kept. Default: false.
 	OptionSkipQueryResultTables = "bigquery.skip_query_result_tables"
+
+	// OptionGetObjectsSkipTableMetadata, when true, makes GetObjects at
+	// ObjectDepthTables enumerate tables with tables.list alone instead of
+	// issuing an additional tables.get per table. table_type is taken from the
+	// list response and table_constraints is left null. Depths that include
+	// columns are unaffected. Default is false.
+	OptionGetObjectsSkipTableMetadata = "bigquery.get_objects.skip_table_metadata"
 )
 
 var (

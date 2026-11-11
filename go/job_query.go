@@ -196,7 +196,16 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 	}
 
 	if err := js.Err(); err != nil {
-		return nil, enhancer, jobID, -1, wrap(errToAdbcErr(adbc.StatusInternal, err, "complete job"))
+		// Tag only a job BigQuery reports as done and failed, so the caller
+		// knows a new job is safe to submit.
+		jobErr := errToAdbcErr(adbc.StatusInternal, err, "complete job")
+		if adbcErr, ok := jobErr.(adbc.Error); ok {
+			if bqErr, ok := errors.AsType[*bigquery.Error](err); ok {
+				adbcErr.Details = append(adbcErr.Details, &adbc.TextErrorDetail{Name: ErrorDetailJobErrorReason, Detail: bqErr.Reason})
+				jobErr = adbcErr
+			}
+		}
+		return nil, enhancer, jobID, -1, wrap(jobErr)
 	} else if !js.Done() {
 		return nil, enhancer, jobID, -1, wrap(adbc.Error{
 			Code: adbc.StatusInternal,

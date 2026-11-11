@@ -252,6 +252,12 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 			return nil, enhancer, jobID, -1, wrap(errToAdbcErr(adbc.StatusInternal, err, "read query results"))
 		}
 
+		// A script whose last statement returns nothing has no schema, and
+		// opening a stream on it hangs until the context is canceled.
+		if mayReturnResults && stats.StatementType == "SCRIPT" && len(iter.Schema) == 0 {
+			mayReturnResults = false
+		}
+
 		// We need to detect if this actually returned data. Originally we
 		// checked for the presence of a schema, but it turns out statements
 		// like CREATE VIEW return a schema! Then we checked if there are
@@ -286,6 +292,7 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 			}
 			totalRows = int64(iter.TotalRows)
 		} else if statsOk {
+			arrowIterator = emptyArrowIterator{iter.Schema}
 			totalRows = stats.NumDMLAffectedRows
 		} else {
 			arrowIterator = emptyArrowIterator{iter.Schema}

@@ -119,6 +119,7 @@ const (
 	OptionQueryDryRun                  = "bigquery.query.dry_run"
 	OptionQueryCreateSession           = "bigquery.query.create_session"
 	OptionQueryJobTimeout              = "bigquery.query.job_timeout"
+	OptionQueryJobCreationTimeout      = "bigquery.query.job_creation_timeout"
 	// OptionQueryReservation specifies the BigQuery reservation to use for query
 	// execution. The value must be a full reservation resource path of the form
 	// "projects/<project>/locations/<location>/reservations/<reservation>".
@@ -320,6 +321,7 @@ var (
 		"adbc.bigquery.sql.query.disable_flattened_results":   OptionQueryDisableFlattenedResults,
 		"adbc.bigquery.sql.query.disable_query_cache":         OptionQueryDisableQueryCache,
 		"adbc.bigquery.sql.query.dry_run":                     OptionQueryDryRun,
+		"adbc.bigquery.sql.query.job_creation_timeout":        OptionQueryJobCreationTimeout,
 		"adbc.bigquery.sql.query.job_timeout":                 OptionQueryJobTimeout,
 		"adbc.bigquery.sql.query.max_billing_tier":            OptionQueryMaxBillingTier,
 		"adbc.bigquery.sql.query.max_bytes_billed":            OptionQueryMaxBytesBilled,

@@ -32,6 +32,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -40,6 +41,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	bq "google.golang.org/api/bigquery/v2"
 	"google.golang.org/api/option"
 )
 
@@ -406,6 +408,97 @@ func TestRunQueryFailedJobCarriesErrorReason(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestParseDuplicateJobRef(t *testing.T) {
+	for _, tc := range []struct {
+		msg  string
+		want *bq.JobReference
+	}{
+		{"Already Exists: Job test-project:US.job_abc", &bq.JobReference{ProjectId: "test-project", Location: "US", JobId: "job_abc"}},
+		{"Already Exists: Job example.com:my-project:europe-west2.adbc-0190", &bq.JobReference{ProjectId: "example.com:my-project", Location: "europe-west2", JobId: "adbc-0190"}},
+		{"Already Exists: Job google.com:a.b:us-west1.job-1, reason: duplicate", &bq.JobReference{ProjectId: "google.com:a.b", Location: "us-west1", JobId: "job-1"}},
+		{"Already Exists: Job test-project:job_abc", &bq.JobReference{ProjectId: "test-project", JobId: "job_abc"}},
+		{"Already Exists: Job duplicate", nil},
+		{"Already Exists: Job test-project:US.", nil},
+		{"Already Exists: Job :US.job_abc", nil},
+		{"Already Exists: Table test-project:dataset.table", nil},
+		{"", nil},
+	} {
+		t.Run(tc.msg, func(t *testing.T) {
+			got, ok := parseDuplicateJobRef(tc.msg)
+			assert.Equal(t, tc.want != nil, ok)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// A jobs.query retry that finds the job its earlier attempt created must read
+// that job, not fail.
+func TestRunQueryOptionalRecoversJobAfterDuplicateQuery(t *testing.T) {
+	var queries atomic.Int64
+	polled := make(chan string, 16)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/bigquery/v2/projects/p/queries":
+			if queries.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = fmt.Fprint(w, `{"error":{"code":503,"message":"injected"}}`)
+				return
+			}
+			w.WriteHeader(http.StatusConflict)
+			_, _ = fmt.Fprint(w, `{"error":{"code":409,"message":"Already Exists: Job example.com:p:europe-west2.promoted","errors":[{"reason":"duplicate"}]}}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/bigquery/v2/projects/example.com:p/jobs/promoted":
+			polled <- r.URL.Query().Get("location")
+			_, _ = fmt.Fprint(w, `{"configuration":{"query":{"query":"SELECT 1"}},"jobReference":{"projectId":"example.com:p","location":"europe-west2","jobId":"promoted"},"statistics":{"query":{"statementType":"UPDATE"}},"status":{"state":"DONE"}}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/bigquery/v2/projects/example.com:p/queries/promoted":
+			_, _ = fmt.Fprint(w, `{"jobComplete":true,"schema":{"fields":[]},"totalRows":"0"}`)
+		default:
+			t.Errorf("unexpected BigQuery request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := bigquery.NewClient(context.Background(), "p", option.WithEndpoint(srv.URL+"/bigquery/v2/"), option.WithHTTPClient(srv.Client()), option.WithoutAuthentication())
+	require.NoError(t, err)
+	defer client.Close()
+
+	query := client.Query("SELECT 1")
+	mode := bigquery.JobCreationModeOptional
+	query.JobCreationMode = &mode
+	it, _, _, _, err := runQuery(context.Background(), quietLogger(), client, query, false, false, 0, memory.DefaultAllocator, &statement{})
+	require.NoError(t, err)
+	require.NotNil(t, it)
+	assert.EqualValues(t, 2, queries.Load())
+	assert.Equal(t, "europe-west2", <-polled)
+	assert.Equal(t, "promoted", query.JobID)
+}
+
+func TestRunQueryOptionalUnparsedDuplicateIsAlreadyExists(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodPost || r.URL.Path != "/bigquery/v2/projects/p/queries" {
+			t.Errorf("unexpected BigQuery request: %s %s", r.Method, r.URL.Path)
+		}
+		w.WriteHeader(http.StatusConflict)
+		_, _ = fmt.Fprint(w, `{"error":{"code":409,"message":"Already Exists: Job duplicate","errors":[{"reason":"duplicate"}]}}`)
+	}))
+	defer srv.Close()
+
+	client, err := bigquery.NewClient(context.Background(), "p", option.WithEndpoint(srv.URL+"/bigquery/v2/"), option.WithHTTPClient(srv.Client()), option.WithoutAuthentication())
+	require.NoError(t, err)
+	defer client.Close()
+
+	query := client.Query("SELECT 1")
+	mode := bigquery.JobCreationModeOptional
+	query.JobCreationMode = &mode
+	_, _, _, _, err = runQuery(context.Background(), quietLogger(), client, query, false, false, 0, memory.DefaultAllocator, &statement{})
+	var adbcErr adbc.Error
+	require.ErrorAs(t, err, &adbcErr)
+	assert.Equal(t, adbc.StatusAlreadyExists, adbcErr.Code)
+	assert.Empty(t, adbcErr.Details)
 }
 
 type failingArrowIterator struct{}

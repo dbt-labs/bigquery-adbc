@@ -30,6 +30,7 @@ import (
 	"log"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -86,11 +87,20 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 	// response means the client did not attempt jobs.query. ExecuteUpdate
 	// always inserts a job so that DML can always be cancelled.
 	var resp *bq.QueryResponse
+	var jobRef *bq.JobReference
 	if !executeUpdate && !query.DryRun && query.JobCreationMode != nil && *query.JobCreationMode == bigquery.JobCreationModeOptional {
 		var err error
 		resp, err = query.TryRead(ctx)
-		if err != nil {
+		if apiErr, ok := errors.AsType[*googleapi.Error](err); ok && apiErr.Code == http.StatusConflict {
+			// A retried jobs.query can collide with the job its earlier attempt
+			// created. Read that job instead of failing.
+			if jobRef, ok = parseDuplicateJobRef(apiErr.Message); !ok {
+				return nil, nil, nil, -1, errToAdbcErr(adbc.StatusAlreadyExists, err, "read query")
+			}
+		} else if err != nil {
 			return nil, nil, nil, -1, errToAdbcErr(adbc.StatusInternal, err, "read query")
+		} else if resp != nil {
+			jobRef = resp.JobReference
 		}
 		if resp != nil && resp.JobReference == nil {
 			// No job was created, so there is nothing for Cancel to target.
@@ -108,10 +118,9 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 	}
 
 	jobIDConfig := &query.JobIDConfig
-	if resp != nil {
+	if jobRef != nil {
 		// BigQuery created a job. Register its ID so Cancel targets it.
-		jr := resp.JobReference
-		jobIDConfig = &bigquery.JobIDConfig{JobID: jr.JobId, ProjectID: jr.ProjectId, Location: jr.Location}
+		jobIDConfig = &bigquery.JobIDConfig{JobID: jobRef.JobId, ProjectID: jobRef.ProjectId, Location: jobRef.Location}
 	}
 	activeJob := st.beginJob(client, jobIDConfig)
 	defer st.finishJob(ctx, logger, activeJob)
@@ -120,9 +129,8 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 	// 10-minute deadline.
 	var job *bigquery.Job
 	var err error
-	if resp != nil {
-		jr := resp.JobReference
-		job, err = client.JobFromProject(ctx, jr.ProjectId, jr.JobId, jr.Location)
+	if jobRef != nil {
+		job, err = client.JobFromProject(ctx, jobRef.ProjectId, jobRef.JobId, jobRef.Location)
 		if err != nil {
 			return nil, nil, nil, -1, errToAdbcErr(adbc.StatusInternal, err, "get job from query response")
 		}
@@ -284,6 +292,32 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 	// via schema metadata) without reaching for the *bigquery.Job.
 	query.JobID = job.ID()
 	return arrowIterator, js, enhancer, totalRows, nil
+}
+
+// parseDuplicateJobRef reads the job from a 409 message such as
+// "Already Exists: Job example.com:project:US.job_id". A project ID may be
+// domain-scoped and contain ':' and '.', but locations and job IDs contain
+// neither, so the reference splits at its last ':' and then at the next '.'.
+func parseDuplicateJobRef(msg string) (*bq.JobReference, bool) {
+	_, ref, ok := strings.Cut(msg, "Already Exists: Job ")
+	if !ok {
+		return nil, false
+	}
+	if i := strings.IndexAny(ref, " ,;"); i >= 0 {
+		ref = ref[:i]
+	}
+	colon := strings.LastIndex(ref, ":")
+	if colon <= 0 {
+		return nil, false
+	}
+	location, jobID, found := strings.Cut(ref[colon+1:], ".")
+	if !found {
+		location, jobID = "", location
+	}
+	if jobID == "" {
+		return nil, false
+	}
+	return &bq.JobReference{ProjectId: ref[:colon], Location: location, JobId: jobID}, true
 }
 
 func ipcReaderFromArrowIterator(arrowIterator bigquery.ArrowIterator, enhancer schemaEnhancer, alloc memory.Allocator) (*ipc.Reader, *arrow.Schema, error) {

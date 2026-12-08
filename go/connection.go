@@ -516,8 +516,12 @@ func (c *connectionImpl) ListTableTypes(ctx context.Context) ([]string, error) {
 
 func (c *connectionImpl) exec(ctx context.Context, stmt string, config func(*bigquery.QueryConfig)) (*bigquery.JobStatus, error) {
 	query := c.client.Query(stmt)
-	query.DefaultProjectID = c.catalog
-	query.DefaultDatasetID = c.dbSchema
+	// The client sends a dataset reference when either field is set, and
+	// BigQuery rejects one with an empty dataset ID.
+	if c.dbSchema != "" {
+		query.DefaultProjectID = c.catalog
+		query.DefaultDatasetID = c.dbSchema
+	}
 	if c.sessionID != nil {
 		query.ConnectionProperties = append(query.ConnectionProperties, &bigquery.ConnectionProperty{
 			Key:   "session_id",
@@ -754,18 +758,20 @@ func (c *connectionImpl) GetTableSchema(ctx context.Context, catalog *string, db
 
 // NewStatement initializes a new statement object tied to this connection
 func (c *connectionImpl) NewStatement(ctx context.Context) (adbc.StatementWithContext, error) {
-	return &statement{
+	st := &statement{
 		alloc:                  c.Alloc,
 		cnxn:                   c,
 		parameterMode:          OptionValueQueryParameterModePositional,
 		resultRecordBufferSize: c.resultRecordBufferSize,
 		prefetchConcurrency:    c.prefetchConcurrency,
 		ingest:                 driverbase.NewBulkIngestOptions(),
-		queryConfig: bigquery.QueryConfig{
-			DefaultProjectID: c.catalog,
-			DefaultDatasetID: c.dbSchema,
-		},
-	}, nil
+	}
+	// See exec: a default project without a dataset is rejected.
+	if c.dbSchema != "" {
+		st.queryConfig.DefaultProjectID = c.catalog
+		st.queryConfig.DefaultDatasetID = c.dbSchema
+	}
+	return st, nil
 }
 
 func (c *connectionImpl) GetOption(ctx context.Context, key string) (string, error) {

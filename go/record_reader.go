@@ -90,7 +90,7 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 		var err error
 		resp, err = query.TryRead(ctx)
 		if err != nil {
-			return nil, nil, nil, -1, errToAdbcErr(adbc.StatusInternal, err, "read query")
+			return nil, nil, nil, -1, queryErrToAdbcErr(err)
 		}
 		if resp != nil && resp.JobReference == nil {
 			// No job was created, so there is nothing for Cancel to target.
@@ -198,10 +198,8 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 
 	if err := js.Err(); err != nil {
 		jobErr := errToAdbcErr(adbc.StatusInternal, err, "complete job")
-		adbcErr, isAdbcErr := jobErr.(adbc.Error)
-		if bqErr, ok := errors.AsType[*bigquery.Error](err); ok && isAdbcErr {
-			adbcErr.Details = append(adbcErr.Details, &adbc.TextErrorDetail{Name: ErrorDetailJobErrorReason, Detail: bqErr.Reason})
-			jobErr = adbcErr
+		if bqErr, ok := errors.AsType[*bigquery.Error](err); ok {
+			jobErr = withJobErrorReason(jobErr, bqErr.Reason)
 		}
 		return nil, js, enhancer, -1, wrap(jobErr)
 	} else if !js.Done() {
@@ -284,6 +282,34 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 	// via schema metadata) without reaching for the *bigquery.Job.
 	query.JobID = job.ID()
 	return arrowIterator, js, enhancer, totalRows, nil
+}
+
+// queryErrToAdbcErr maps a jobs.query error. jobs.query reports a failed
+// query as an HTTP error instead of a failed job, so map it by its reason the
+// same way a failed job is mapped.
+func queryErrToAdbcErr(err error) error {
+	mapped := errToAdbcErr(adbc.StatusInternal, err, "read query")
+	apiErr, ok := errors.AsType[*googleapi.Error](err)
+	if !ok || len(apiErr.Errors) == 0 || apiErr.Errors[0].Reason == "" {
+		return mapped
+	}
+	reason := apiErr.Errors[0].Reason
+	// A retryable reason surfaces only once the retries end on a context
+	// error, and that error decides the status.
+	if adbcErr, ok := mapped.(adbc.Error); ok && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		adbcErr.Code = reasonStatus(reason, adbcErr.Code)
+		mapped = adbcErr
+	}
+	return withJobErrorReason(mapped, reason)
+}
+
+func withJobErrorReason(err error, reason string) error {
+	adbcErr, ok := err.(adbc.Error)
+	if !ok {
+		return err
+	}
+	adbcErr.Details = append(adbcErr.Details, &adbc.TextErrorDetail{Name: ErrorDetailJobErrorReason, Detail: reason})
+	return adbcErr
 }
 
 func ipcReaderFromArrowIterator(arrowIterator bigquery.ArrowIterator, enhancer schemaEnhancer, alloc memory.Allocator) (*ipc.Reader, *arrow.Schema, error) {

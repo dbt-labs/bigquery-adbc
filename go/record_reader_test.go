@@ -40,6 +40,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	bq "google.golang.org/api/bigquery/v2"
 	"google.golang.org/api/option"
 )
 
@@ -179,6 +180,21 @@ func TestMakeDryRunReaderAttachesJobStatisticsMetadata(t *testing.T) {
 	assert.Equal(t, "3", metadata["BIGQUERY:statistics:query:billing_tier"])
 	assert.Equal(t, "SELECT", metadata["BIGQUERY:statistics:query:statement_type"])
 	assert.Equal(t, "dryrun-job", metadata[MetadataKeyBigqueryQueryID])
+}
+
+func TestQueryResponseQueryID(t *testing.T) {
+	jobless := make(map[string]string)
+	require.NoError(t, (&queryResponseSchemaEnhancer{resp: &bq.QueryResponse{QueryId: "query-abc"}}).GetMetadata(jobless))
+	assert.Equal(t, "query-abc", jobless[MetadataKeyBigqueryQueryID])
+
+	// A promoted result reports its job ID.
+	resp := &bq.QueryResponse{QueryId: "query-abc", JobReference: &bq.JobReference{JobId: "job-abc"}}
+	promoted := make(map[string]string)
+	require.NoError(t, (&queryResponseSchemaEnhancer{resp: resp}).GetMetadata(promoted))
+	assert.NotContains(t, promoted, MetadataKeyBigqueryQueryID)
+	enhancer := &compositeSchemaEnhancer{enhancers: []schemaEnhancer{&queryResponseSchemaEnhancer{resp: resp}, &jobStatisticsSchemaEnhancer{stats: sampleJobStatistics(), jobID: "job-abc"}}}
+	require.NoError(t, enhancer.GetMetadata(promoted))
+	assert.Equal(t, "job-abc", promoted[MetadataKeyBigqueryQueryID])
 }
 
 func sampleJobStatistics() *bigquery.JobStatistics {

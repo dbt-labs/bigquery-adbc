@@ -15,7 +15,9 @@
 package bigquery
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,6 +27,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,6 +36,7 @@ import (
 	"github.com/apache/arrow-adbc/go/adbc"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/api/option"
@@ -352,7 +356,7 @@ func TestRunQueryUsesFreshGeneratedJobID(t *testing.T) {
 	query := client.Query("UPDATE test SET value = 1")
 	ids := make([]string, 2)
 	for i := range ids {
-		_, _, _, err = runQuery(context.Background(), quietLogger(), client, query, true, false, 0, memory.DefaultAllocator, st)
+		_, _, _, _, err = runQuery(context.Background(), quietLogger(), client, query, true, false, 0, memory.DefaultAllocator, st)
 		require.NoError(t, err)
 		ids[i] = query.JobID
 		require.Equal(t, ids[i], <-srv.accepted)
@@ -418,4 +422,207 @@ func TestStatementCancelStopsJobInsertResends(t *testing.T) {
 
 func connectionBaseForCancellationTest() driverbase.ConnectionImplBase {
 	return driverbase.ConnectionImplBase{Logger: quietLogger()}
+}
+
+// optionalQueryServer answers jobs.query with a fixed response and serves the
+// job it names, if any, as RUNNING until it is cancelled.
+type optionalQueryServer struct {
+	t         *testing.T
+	server    *httptest.Server
+	response  string
+	queried   chan map[string]any
+	release   chan struct{}
+	polled    chan string
+	cancelled chan string
+	jobsCalls atomic.Int64
+	done      atomic.Bool
+}
+
+func newOptionalQueryServer(t *testing.T, response string) *optionalQueryServer {
+	s := &optionalQueryServer{
+		t:         t,
+		response:  response,
+		queried:   make(chan map[string]any, 1),
+		polled:    make(chan string, 64),
+		cancelled: make(chan string, 1),
+	}
+	s.server = httptest.NewServer(http.HandlerFunc(s.serve))
+	return s
+}
+
+func (s *optionalQueryServer) close() { s.server.Close() }
+
+func (s *optionalQueryServer) client() (*cloudbigquery.Client, error) {
+	client, err := cloudbigquery.NewClient(
+		context.Background(),
+		"test-project",
+		option.WithEndpoint(s.server.URL+"/bigquery/v2/"),
+		option.WithHTTPClient(s.server.Client()),
+		option.WithoutAuthentication(),
+	)
+	if err == nil {
+		client.Location = "us-west1"
+	}
+	return client, err
+}
+
+func (s *optionalQueryServer) serve(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	path := strings.TrimPrefix(r.URL.Path, "/bigquery/v2/projects/test-project")
+	if r.Method == http.MethodPost && path == "/queries" {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			s.t.Errorf("decode jobs.query body: %v", err)
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		s.queried <- body
+		if s.release != nil {
+			<-s.release
+		}
+		_, _ = io.WriteString(w, s.response)
+		return
+	}
+
+	s.jobsCalls.Add(1)
+	jobID := strings.TrimSuffix(strings.TrimPrefix(path, "/jobs/"), "/cancel")
+	jobResource := func(state string) string {
+		return fmt.Sprintf(`{"configuration":{"query":{"query":"SELECT 1","useLegacySql":false}},"jobReference":{"projectId":"test-project","location":%q,"jobId":%q},"statistics":{"query":{"statementType":"UPDATE","numDmlAffectedRows":"0"}},"status":{"state":%q}}`, r.URL.Query().Get("location"), jobID, state)
+	}
+	if r.Method == http.MethodGet && strings.HasPrefix(path, "/jobs/") {
+		s.polled <- jobID + "@" + r.URL.Query().Get("location")
+		state := "RUNNING"
+		if s.done.Load() {
+			state = "DONE"
+		}
+		_, _ = io.WriteString(w, jobResource(state))
+		return
+	}
+	if r.Method == http.MethodPost && strings.HasSuffix(path, "/cancel") {
+		s.cancelled <- jobID + "@" + r.URL.Query().Get("location")
+		s.done.Store(true)
+		_, _ = fmt.Fprintf(w, `{"job":%s}`, jobResource("DONE"))
+		return
+	}
+	http.NotFound(w, r)
+}
+
+// inlineArrowResponse builds a jobs.query response that carries one Arrow
+// batch inline and no job reference.
+func inlineArrowResponse(t *testing.T) string {
+	schema := arrow.NewSchema([]arrow.Field{{Name: "x", Type: arrow.PrimitiveTypes.Int64, Nullable: true}}, nil)
+	bldr := array.NewRecordBuilder(memory.DefaultAllocator, schema)
+	defer bldr.Release()
+	bldr.Field(0).(*array.Int64Builder).Append(42)
+	rec := bldr.NewRecordBatch()
+	defer rec.Release()
+
+	stream := func(recs ...arrow.RecordBatch) []byte {
+		var buf bytes.Buffer
+		w := ipc.NewWriter(&buf, ipc.WithSchema(schema))
+		for _, r := range recs {
+			require.NoError(t, w.Write(r))
+		}
+		require.NoError(t, w.Close())
+		return buf.Bytes()
+	}
+	// Each stream ends with an 8-byte end-of-stream marker.
+	schemaOnly := stream()
+	schemaBytes := schemaOnly[:len(schemaOnly)-8]
+	full := stream(rec)
+	batchBytes := full[len(schemaBytes) : len(full)-8]
+
+	return fmt.Sprintf(`{"jobComplete":true,"totalRows":"1","jobCreationReason":null,"arrowSchema":{"serializedSchema":%q},"arrowRecordBatch":{"serializedRecordBatch":%q}}`,
+		base64.StdEncoding.EncodeToString(schemaBytes), base64.StdEncoding.EncodeToString(batchBytes))
+}
+
+func optionalQuery(client *cloudbigquery.Client) *cloudbigquery.Query {
+	query := client.Query("SELECT 42 AS x")
+	mode := cloudbigquery.JobCreationModeOptional
+	query.JobCreationMode = &mode
+	return query
+}
+
+// A jobless query has no job to cancel, so it must not register one.
+func TestRunQueryOptionalServesInlineArrowWithoutJob(t *testing.T) {
+	srv := newOptionalQueryServer(t, inlineArrowResponse(t))
+	defer srv.close()
+	srv.release = make(chan struct{})
+	client, err := srv.client()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, client.Close()) }()
+
+	st := &statement{cnxn: &connectionImpl{client: client, ConnectionImplBase: connectionBaseForCancellationTest()}}
+	type result struct {
+		it       cloudbigquery.ArrowIterator
+		js       *cloudbigquery.JobStatus
+		enhancer schemaEnhancer
+		rows     int64
+		err      error
+	}
+	done := make(chan result, 1)
+	go func() {
+		it, js, enhancer, rows, err := runQuery(context.Background(), quietLogger(), client, optionalQuery(client), false, false, 0, memory.DefaultAllocator, st)
+		done <- result{it, js, enhancer, rows, err}
+	}()
+
+	body := <-srv.queried
+	require.Equal(t, "JOB_CREATION_OPTIONAL", body["jobCreationMode"])
+	requireStatus(t, st.Cancel(context.Background()), adbc.StatusInvalidState)
+	close(srv.release)
+
+	res := <-done
+	require.NoError(t, res.err)
+	require.Nil(t, res.js)
+	require.EqualValues(t, 1, res.rows)
+	require.NotNil(t, res.enhancer)
+	require.Nil(t, st.activeJob)
+	require.Zero(t, srv.jobsCalls.Load(), "jobless query touched the jobs API")
+
+	rdr, schema, err := ipcReaderFromArrowIterator(res.it, res.enhancer, memory.DefaultAllocator)
+	require.NoError(t, err)
+	defer rdr.Release()
+	require.Equal(t, "x", schema.Field(0).Name)
+	require.True(t, rdr.Next())
+	require.Equal(t, int64(42), rdr.RecordBatch().Column(0).(*array.Int64).Value(0))
+	require.False(t, rdr.Next())
+	require.NoError(t, rdr.Err())
+}
+
+// When jobs.query creates a job anyway, Cancel must target that job.
+func TestStatementCancelTargetsJobCreatedByJobsQuery(t *testing.T) {
+	srv := newOptionalQueryServer(t, `{"jobComplete":false,"jobReference":{"projectId":"test-project","jobId":"created-by-query","location":"europe-west2"},"jobCreationReason":{"code":"LONG_RUNNING"}}`)
+	defer srv.close()
+	client, err := srv.client()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, client.Close()) }()
+
+	st := &statement{cnxn: &connectionImpl{client: client, ConnectionImplBase: connectionBaseForCancellationTest()}}
+	execErr := make(chan error, 1)
+	go func() {
+		_, _, _, _, err := runQuery(context.Background(), quietLogger(), client, optionalQuery(client), true, false, 0, memory.DefaultAllocator, st)
+		execErr <- err
+	}()
+
+	<-srv.queried
+	select {
+	case polled := <-srv.polled:
+		require.Equal(t, "created-by-query@europe-west2", polled)
+	case <-time.After(10 * time.Second):
+		t.Fatal("job created by jobs.query was not polled")
+	}
+	require.NoError(t, st.Cancel(context.Background()))
+	select {
+	case cancelled := <-srv.cancelled:
+		require.Equal(t, "created-by-query@europe-west2", cancelled)
+	case <-time.After(10 * time.Second):
+		t.Fatal("jobs.cancel was not sent")
+	}
+	select {
+	case err := <-execErr:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("execution did not return after cancellation")
+	}
+	require.Nil(t, st.activeJob)
 }

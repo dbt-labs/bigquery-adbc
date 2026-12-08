@@ -63,7 +63,7 @@ func TestEmptyArrowIteratorSerializedArrowSchema(t *testing.T) {
 	serializedSchema := iter.SerializedArrowSchema()
 
 	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
-	rdr, schema, err := ipcReaderFromArrowIterator(iter, nil, "", alloc)
+	rdr, schema, err := ipcReaderFromArrowIterator(iter, nil, alloc)
 	require.NoError(t, err)
 	defer rdr.Release()
 	require.Empty(t, schema.Fields(), "serialized schema had %d bytes", len(serializedSchema))
@@ -73,9 +73,9 @@ func TestEmptyArrowIteratorSerializedArrowSchema(t *testing.T) {
 func TestMetadataFromJobStatistics(t *testing.T) {
 	stats := sampleJobStatistics()
 
-	md, err := metadataFromJobStatistics(stats, "")
+	metadata := make(map[string]string)
+	err := metadataFromJobStatistics(metadata, stats, "")
 	require.NoError(t, err)
-	metadata := md.ToMap()
 
 	assert.Equal(t, "2026-01-02T03:04:05.000000006Z", metadata["BIGQUERY:statistics:creation_time"])
 	assert.Equal(t, "1024", metadata["BIGQUERY:statistics:total_bytes_processed"])
@@ -158,7 +158,7 @@ func TestIpcReaderFromArrowIteratorAttachesJobStatisticsMetadata(t *testing.T) {
 	iter := emptyArrowIterator{}
 
 	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
-	rdr, schema, err := ipcReaderFromArrowIterator(iter, sampleJobStatistics(), "job-abc", alloc)
+	rdr, schema, err := ipcReaderFromArrowIterator(iter, &jobStatisticsSchemaEnhancer{stats: sampleJobStatistics(), jobID: "job-abc"}, alloc)
 	require.NoError(t, err)
 	defer rdr.Release()
 
@@ -283,7 +283,7 @@ func TestRunQueryRecoversExistingJobAfterDuplicateInsert(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	ctx := context.WithValue(context.Background(), ContextKeyUseStorageApiDisabledClient, false)
 	for range 2 {
-		iterator, _, rows, err := runQuery(ctx, logger, client, query, false, false, 0, memory.DefaultAllocator, &statement{})
+		iterator, _, _, rows, err := runQuery(ctx, logger, client, query, false, false, 0, memory.DefaultAllocator, &statement{})
 		if err != nil {
 			t.Fatalf("run query after duplicate insert: %v", err)
 		}
@@ -338,7 +338,7 @@ func TestRunQueryResendsTimedOutJobInsert(t *testing.T) {
 	defer client.Close()
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	_, _, _, err = runQuery(ctx, logger, client, client.Query("SELECT 1"), true, false, 100*time.Millisecond, memory.DefaultAllocator, &statement{})
+	_, _, _, _, err = runQuery(ctx, logger, client, client.Query("SELECT 1"), true, false, 100*time.Millisecond, memory.DefaultAllocator, &statement{})
 	require.NoError(t, err)
 	require.Len(t, insertedJobIDs, 2)
 	assert.Equal(t, insertedJobIDs[0], insertedJobIDs[1])
@@ -387,7 +387,7 @@ func TestRunQueryFailedJobCarriesErrorReason(t *testing.T) {
 			defer client.Close()
 
 			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-			_, _, _, err = runQuery(context.Background(), logger, client, client.Query("SELECT 1"), false, true, 0, memory.DefaultAllocator, &statement{})
+			_, _, _, _, err = runQuery(context.Background(), logger, client, client.Query("SELECT 1"), false, true, 0, memory.DefaultAllocator, &statement{})
 
 			var adbcErr adbc.Error
 			require.True(t, errors.As(err, &adbcErr), "got %v", err)
@@ -423,7 +423,7 @@ func (failingArrowIterator) SerializedArrowSchema() []byte {
 }
 
 func TestIpcReaderFromArrowIteratorPropagatesReaderError(t *testing.T) {
-	rdr, schema, err := ipcReaderFromArrowIterator(failingArrowIterator{}, &bigquery.JobStatistics{}, "job", memory.DefaultAllocator)
+	rdr, schema, err := ipcReaderFromArrowIterator(failingArrowIterator{}, &jobStatisticsSchemaEnhancer{stats: &bigquery.JobStatistics{}, jobID: "job"}, memory.DefaultAllocator)
 
 	require.Error(t, err)
 	require.Nil(t, rdr)

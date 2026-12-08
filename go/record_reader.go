@@ -83,9 +83,10 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 	query.JobID = ""
 
 	// jobs.query rejects a preset job ID, so this runs before beginJob. A nil
-	// response means the client did not attempt jobs.query.
+	// response means the client did not attempt jobs.query. ExecuteUpdate
+	// always inserts a job so that DML can always be cancelled.
 	var resp *bq.QueryResponse
-	if !query.DryRun && query.JobCreationMode != nil && *query.JobCreationMode == bigquery.JobCreationModeOptional {
+	if !executeUpdate && !query.DryRun && query.JobCreationMode != nil && *query.JobCreationMode == bigquery.JobCreationModeOptional {
 		var err error
 		resp, err = query.TryRead(ctx)
 		if err != nil {

@@ -517,6 +517,74 @@ func TestRunQueryOptionalWithoutArrowRunsJob(t *testing.T) {
 	assert.NotEmpty(t, query.JobID)
 }
 
+// cancelOnCloseTransport cancels a context once an armed response body is
+// closed, so the cancel lands after a request succeeds.
+type cancelOnCloseTransport struct {
+	armed  atomic.Bool
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnCloseTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := http.DefaultTransport.RoundTrip(r)
+	if err == nil && c.armed.Load() {
+		resp.Body = cancelOnCloseBody{ReadCloser: resp.Body, cancel: c.cancel}
+	}
+	return resp, err
+}
+
+type cancelOnCloseBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b cancelOnCloseBody) Close() error {
+	b.cancel()
+	return b.ReadCloser.Close()
+}
+
+func TestSafeWaitForJobCancelledDuringBackoff(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{name: "job running", status: http.StatusOK, body: `{"configuration":{"query":{"query":"SELECT 1"}},"jobReference":{"projectId":"p","jobId":"j"},"status":{"state":"RUNNING"}}`},
+		{name: "retryable poll error", status: http.StatusInternalServerError, body: `{"error":{"code":500,"message":"injected","errors":[{"reason":"backendError"}]}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var armed atomic.Bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if !armed.Load() {
+					_, _ = fmt.Fprint(w, `{"configuration":{"query":{"query":"SELECT 1"}},"jobReference":{"projectId":"p","jobId":"j"},"status":{"state":"RUNNING"}}`)
+					return
+				}
+				w.WriteHeader(tc.status)
+				_, _ = fmt.Fprint(w, tc.body)
+			}))
+			defer srv.Close()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			transport := &cancelOnCloseTransport{cancel: cancel}
+			client, err := bigquery.NewClient(context.Background(), "p", option.WithEndpoint(srv.URL+"/bigquery/v2/"), option.WithHTTPClient(&http.Client{Transport: transport}), option.WithoutAuthentication())
+			require.NoError(t, err)
+			defer client.Close()
+			job, err := client.JobFromID(context.Background(), "j")
+			require.NoError(t, err)
+
+			// The status poll returns, then the context is cancelled before
+			// the backoff sleep.
+			armed.Store(true)
+			transport.armed.Store(true)
+			_, err = safeWaitForJob(ctx, quietLogger(), job)
+			var adbcErr adbc.Error
+			require.ErrorAs(t, err, &adbcErr)
+			assert.Equal(t, adbc.StatusCancelled, adbcErr.Code)
+		})
+	}
+}
+
 func TestRunQueryOptionalQueryErrorCarriesReason(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

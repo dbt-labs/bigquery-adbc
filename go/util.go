@@ -85,7 +85,7 @@ func safeWaitForJob(ctx context.Context, logger *slog.Logger, job *bigquery.Job)
 				duration := backoff.Pause()
 				logger.DebugContext(ctx, "retry job", "id", job.ID(), "backoff", duration, "error", err)
 				if err := gax.Sleep(ctx, duration); err != nil {
-					return nil, err
+					return nil, errToAdbcErr(adbc.StatusInternal, err, "poll job status")
 				}
 
 				continue
@@ -101,7 +101,7 @@ func safeWaitForJob(ctx context.Context, logger *slog.Logger, job *bigquery.Job)
 		duration := backoff.Pause()
 		logger.DebugContext(ctx, "job not complete", "id", job.ID(), "backoff", duration)
 		if err := gax.Sleep(ctx, duration); err != nil {
-			return nil, err
+			return nil, errToAdbcErr(adbc.StatusInternal, err, "poll job status")
 		}
 	}
 	logger.DebugContext(ctx, "job complete", "id", job.ID())

@@ -94,6 +94,8 @@ type connectionImpl struct {
 	resultRecordBufferSize int
 	prefetchConcurrency    int
 
+	queryDefaults queryDefaults
+
 	bulkIngestMethod      string
 	bulkIngestCompression string
 
@@ -516,8 +518,12 @@ func (c *connectionImpl) ListTableTypes(ctx context.Context) ([]string, error) {
 
 func (c *connectionImpl) exec(ctx context.Context, stmt string, config func(*bigquery.QueryConfig)) (*bigquery.JobStatus, error) {
 	query := c.client.Query(stmt)
-	query.DefaultProjectID = c.catalog
-	query.DefaultDatasetID = c.dbSchema
+	// The client sends a dataset reference when either field is set, and
+	// BigQuery rejects one with an empty dataset ID.
+	if c.dbSchema != "" {
+		query.DefaultProjectID = c.catalog
+		query.DefaultDatasetID = c.dbSchema
+	}
 	if c.sessionID != nil {
 		query.ConnectionProperties = append(query.ConnectionProperties, &bigquery.ConnectionProperty{
 			Key:   "session_id",
@@ -754,7 +760,7 @@ func (c *connectionImpl) GetTableSchema(ctx context.Context, catalog *string, db
 
 // NewStatement initializes a new statement object tied to this connection
 func (c *connectionImpl) NewStatement(ctx context.Context) (adbc.StatementWithContext, error) {
-	return &statement{
+	st := &statement{
 		alloc:                  c.Alloc,
 		cnxn:                   c,
 		parameterMode:          OptionValueQueryParameterModePositional,
@@ -762,14 +768,24 @@ func (c *connectionImpl) NewStatement(ctx context.Context) (adbc.StatementWithCo
 		prefetchConcurrency:    c.prefetchConcurrency,
 		ingest:                 driverbase.NewBulkIngestOptions(),
 		queryConfig: bigquery.QueryConfig{
-			DefaultProjectID: c.catalog,
-			DefaultDatasetID: c.dbSchema,
+			JobCreationMode:              c.queryDefaults.config.JobCreationMode,
+			QueryResultsFormat:           c.queryDefaults.config.QueryResultsFormat,
+			QueryResultsCompressionCodec: c.queryDefaults.config.QueryResultsCompressionCodec,
 		},
-	}, nil
+	}
+	// See exec: a default project without a dataset is rejected.
+	if c.dbSchema != "" {
+		st.queryConfig.DefaultProjectID = c.catalog
+		st.queryConfig.DefaultDatasetID = c.dbSchema
+	}
+	return st, nil
 }
 
 func (c *connectionImpl) GetOption(ctx context.Context, key string) (string, error) {
 	key = remapOption(key)
+	if handled, value, err := c.queryDefaults.getOption(key); handled {
+		return value, err
+	}
 	switch key {
 	case OptionAuthType:
 		return c.authType, nil
@@ -839,6 +855,9 @@ func (c *connectionImpl) GetOption(ctx context.Context, key string) (string, err
 
 func (c *connectionImpl) SetOption(ctx context.Context, key string, value string) error {
 	key = remapOption(key)
+	if handled, err := c.queryDefaults.setOption(key, value); handled {
+		return err
+	}
 	switch key {
 	case OptionAuthType:
 		value = remapOption(value)
@@ -1584,10 +1603,14 @@ func buildField(schema *bigquery.FieldSchema, level uint) (arrow.Field, error) {
 	if schema.Repeated {
 		// Keep most of the metadata on the top level field, but the
 		// extension has to go on the child
-		var childMetadata map[string]string
+		childMetadata := make(map[string]string)
 		if ext, ok := metadata["ARROW:extension:name"]; ok {
-			childMetadata = map[string]string{"ARROW:extension:name": ext}
+			childMetadata["ARROW:extension:name"] = ext
 			delete(metadata, "ARROW:extension:name")
+		}
+		if ext, ok := metadata["ARROW:extension:metadata"]; ok {
+			childMetadata["ARROW:extension:metadata"] = ext
+			delete(metadata, "ARROW:extension:metadata")
 		}
 		field.Type = arrow.ListOfField(arrow.Field{
 			Name:     "item",

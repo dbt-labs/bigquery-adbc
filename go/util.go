@@ -58,7 +58,7 @@ func safeWaitForJob(ctx context.Context, logger *slog.Logger, job *bigquery.Job)
 
 	// dry-run jobs already have a status. as an optimization, poll LastStatus (which is a simple getter)
 	js = job.LastStatus()
-	if js.Err() != nil || js.Done() {
+	if js != nil && (js.Err() != nil || js.Done()) {
 		logger.DebugContext(ctx, "job complete", "id", job.ID())
 		return js, nil
 	}
@@ -85,7 +85,7 @@ func safeWaitForJob(ctx context.Context, logger *slog.Logger, job *bigquery.Job)
 				duration := backoff.Pause()
 				logger.DebugContext(ctx, "retry job", "id", job.ID(), "backoff", duration, "error", err)
 				if err := gax.Sleep(ctx, duration); err != nil {
-					return nil, err
+					return nil, errToAdbcErr(adbc.StatusInternal, err, "poll job status")
 				}
 
 				continue
@@ -101,7 +101,7 @@ func safeWaitForJob(ctx context.Context, logger *slog.Logger, job *bigquery.Job)
 		duration := backoff.Pause()
 		logger.DebugContext(ctx, "job not complete", "id", job.ID(), "backoff", duration)
 		if err := gax.Sleep(ctx, duration); err != nil {
-			return nil, err
+			return nil, errToAdbcErr(adbc.StatusInternal, err, "poll job status")
 		}
 	}
 	logger.DebugContext(ctx, "job complete", "id", job.ID())
@@ -245,27 +245,7 @@ func errToAdbcErr(defaultStatus adbc.Status, err error, errContext string, conte
 		}
 	} else if bqErr, ok := errors.AsType[*bigquery.Error](err); ok {
 		fmt.Fprintf(&msg, "%s: %s (%s)", bqErr.Reason, bqErr.Message, bqErr.Location)
-
-		switch bqErr.Reason {
-		case "accessDenied", "billingNotEnabled", "blocked":
-			adbcErr.Code = adbc.StatusUnauthorized
-		case "attributeError", "badRequest", "billingTierLimitExceeded", "invalid", "invalidQuery", "invalidUser":
-			adbcErr.Code = adbc.StatusInvalidArgument
-		case "backendError", "jobBackendError", "jobInternalError", "jobRateLimitExceeded", "quotaExceeded", "rateLimitExceeded", "resourceInUse", "resourcesExceeded":
-			adbcErr.Code = adbc.StatusInternal
-		case "duplicate":
-			adbcErr.Code = adbc.StatusAlreadyExists
-		case "notFound", "tableUnavailable":
-			adbcErr.Code = adbc.StatusNotFound
-		case "notImplemented":
-			adbcErr.Code = adbc.StatusNotImplemented
-		case "proxyAuthenticationRequired", "responseTooLarge":
-			adbcErr.Code = adbc.StatusIO
-		case "stopped":
-			adbcErr.Code = adbc.StatusCancelled
-		case "timeout":
-			adbcErr.Code = adbc.StatusTimeout
-		}
+		adbcErr.Code = reasonStatus(bqErr.Reason, adbcErr.Code)
 	} else {
 		msg.WriteString(err.Error())
 	}
@@ -291,6 +271,31 @@ func errToAdbcErr(defaultStatus adbc.Status, err error, errContext string, conte
 	}
 
 	return adbcErr
+}
+
+// reasonStatus maps a BigQuery error reason to an ADBC status.
+func reasonStatus(reason string, fallback adbc.Status) adbc.Status {
+	switch reason {
+	case "accessDenied", "billingNotEnabled", "blocked":
+		return adbc.StatusUnauthorized
+	case "attributeError", "badRequest", "billingTierLimitExceeded", "invalid", "invalidQuery", "invalidUser":
+		return adbc.StatusInvalidArgument
+	case "backendError", "jobBackendError", "jobInternalError", "jobRateLimitExceeded", "quotaExceeded", "rateLimitExceeded", "resourceInUse", "resourcesExceeded":
+		return adbc.StatusInternal
+	case "duplicate":
+		return adbc.StatusAlreadyExists
+	case "notFound", "tableUnavailable":
+		return adbc.StatusNotFound
+	case "notImplemented":
+		return adbc.StatusNotImplemented
+	case "proxyAuthenticationRequired", "responseTooLarge":
+		return adbc.StatusIO
+	case "stopped":
+		return adbc.StatusCancelled
+	case "timeout":
+		return adbc.StatusTimeout
+	}
+	return fallback
 }
 
 const reauthGuidance = "Your Google Workspace admin requires re-authentication (RAPT). " +

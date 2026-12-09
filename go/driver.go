@@ -119,11 +119,23 @@ const (
 	OptionQueryDryRun                  = "bigquery.query.dry_run"
 	OptionQueryCreateSession           = "bigquery.query.create_session"
 	OptionQueryJobTimeout              = "bigquery.query.job_timeout"
+	OptionQueryJobCreationTimeout      = "bigquery.query.job_creation_timeout"
 	// OptionQueryReservation specifies the BigQuery reservation to use for query
 	// execution. The value must be a full reservation resource path of the form
 	// "projects/<project>/locations/<location>/reservations/<reservation>".
 	// When set, the query job is submitted under the specified reservation.
 	OptionQueryReservation = "bigquery.query.reservation"
+
+	OptionQueryJobCreationMode = "bigquery.query.job_creation_mode"
+	JobCreationModeRequired    = "required"
+	JobCreationModeOptional    = "optional"
+
+	OptionQueryResultsFormat                              = "bigquery.query.results_format"
+	ResultsFormatArrow                                    = "arrow"
+	ResultsFormatStructEncoding                           = "struct_encoding"
+	OptionQueryArrowSerializationOptionsBufferCompression = "bigquery.query.arrow_serialization_options.buffer_compression"
+	ResultsCompressionLz4                                 = "lz4"
+	ResultsCompressionZstd                                = "zstd"
 
 	OptionQueryResultBufferSize    = "bigquery.query.result_buffer_size"
 	OptionQueryPrefetchConcurrency = "bigquery.query.prefetch_concurrency"
@@ -320,6 +332,7 @@ var (
 		"adbc.bigquery.sql.query.disable_flattened_results":   OptionQueryDisableFlattenedResults,
 		"adbc.bigquery.sql.query.disable_query_cache":         OptionQueryDisableQueryCache,
 		"adbc.bigquery.sql.query.dry_run":                     OptionQueryDryRun,
+		"adbc.bigquery.sql.query.job_creation_timeout":        OptionQueryJobCreationTimeout,
 		"adbc.bigquery.sql.query.job_timeout":                 OptionQueryJobTimeout,
 		"adbc.bigquery.sql.query.max_billing_tier":            OptionQueryMaxBillingTier,
 		"adbc.bigquery.sql.query.max_bytes_billed":            OptionQueryMaxBytesBilled,
@@ -374,13 +387,14 @@ func NewDriver(alloc memory.Allocator) driverbase.Driver {
 }
 
 func (d *driverImpl) NewDatabaseWithContext(ctx context.Context, opts map[string]string) (adbc.DatabaseWithContext, error) {
-	dbBase, err := driverbase.NewDatabaseImplBase(ctx, &d.DriverImplBase)
+	dbBase, err := driverbase.NewDatabaseImplBase(ctx, &d.DriverImplBase, driverbase.TracingOptions{})
 	if err != nil {
 		return nil, err
 	}
 	db := &databaseImpl{
 		DatabaseImplBase: dbBase,
 		authType:         OptionValueAuthTypeDefault,
+		queryDefaults:    newQueryDefaults(),
 	}
 	if err := db.SetOptions(ctx, opts); err != nil {
 		return nil, err

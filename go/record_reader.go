@@ -96,14 +96,18 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 			// No job was created, so there is nothing for Cancel to target.
 			if !resp.JobComplete {
 				return nil, nil, nil, -1, adbc.Error{Code: adbc.StatusInternal, Msg: "[bq] no job but query is not complete (Google backend error?)"}
-			} else if resp.ArrowSchema == nil || resp.ArrowRecordBatch == nil {
-				return nil, nil, nil, -1, adbc.Error{Code: adbc.StatusInternal, Msg: "[bq] no job but query is complete but no results"}
 			}
-			it, err := newInlineArrowIterator(bigquery.BqToSchema(resp.Schema), resp.ArrowSchema, resp.ArrowRecordBatch)
-			if err != nil {
-				return nil, nil, nil, -1, errToAdbcErr(adbc.StatusInternal, err, "create inline Arrow iterator")
+			if resp.ArrowSchema != nil && resp.ArrowRecordBatch != nil {
+				it, err := newInlineArrowIterator(bigquery.BqToSchema(resp.Schema), resp.ArrowSchema, resp.ArrowRecordBatch)
+				if err != nil {
+					return nil, nil, nil, -1, errToAdbcErr(adbc.StatusInternal, err, "create inline Arrow iterator")
+				}
+				return it, nil, &queryResponseSchemaEnhancer{resp: resp}, int64(resp.TotalRows), nil
 			}
-			return it, nil, &queryResponseSchemaEnhancer{resp: resp}, int64(resp.TotalRows), nil
+			// The rows came back without inline Arrow. This path never runs
+			// DML, so running the query again as a job is safe.
+			logger.WarnContext(ctx, "jobless query returned no inline Arrow results, running it as a job", "query_id", resp.QueryId)
+			resp = nil
 		}
 	}
 

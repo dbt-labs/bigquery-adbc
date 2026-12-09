@@ -32,6 +32,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -469,6 +470,51 @@ func TestRunQueryFailedJobCarriesErrorReason(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRunQueryOptionalWithoutArrowRunsJob(t *testing.T) {
+	var queries, inserts atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		job := func(id string) string {
+			return fmt.Sprintf(`{"configuration":{"query":{"query":"SELECT 1"}},"jobReference":{"projectId":"p","jobId":%q},"statistics":{"query":{"statementType":"UPDATE"}},"status":{"state":"DONE"}}`, id)
+		}
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/bigquery/v2/projects/p/queries":
+			queries.Add(1)
+			_, _ = fmt.Fprint(w, `{"jobComplete":true,"queryId":"q","schema":{"fields":[{"name":"x","type":"INTEGER"}]},"rows":[{"f":[{"v":"1"}]}],"totalRows":"1"}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/bigquery/v2/projects/p/jobs":
+			inserts.Add(1)
+			var body bq.Job
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.JobReference == nil {
+				t.Errorf("decode jobs.insert body: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_, _ = fmt.Fprint(w, job(body.JobReference.JobId))
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/bigquery/v2/projects/p/jobs/"):
+			_, _ = fmt.Fprint(w, job(strings.TrimPrefix(r.URL.Path, "/bigquery/v2/projects/p/jobs/")))
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/bigquery/v2/projects/p/queries/"):
+			_, _ = fmt.Fprint(w, `{"jobComplete":true,"schema":{"fields":[]},"totalRows":"0"}`)
+		default:
+			t.Errorf("unexpected BigQuery request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := bigquery.NewClient(context.Background(), "p", option.WithEndpoint(srv.URL+"/bigquery/v2/"), option.WithHTTPClient(srv.Client()), option.WithoutAuthentication())
+	require.NoError(t, err)
+	defer client.Close()
+
+	query := client.Query("SELECT 1")
+	mode := bigquery.JobCreationModeOptional
+	query.JobCreationMode = &mode
+	_, _, _, _, err = runQuery(context.Background(), quietLogger(), client, query, false, false, 0, memory.DefaultAllocator, &statement{})
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, queries.Load())
+	assert.EqualValues(t, 1, inserts.Load())
+	assert.NotEmpty(t, query.JobID)
 }
 
 func TestRunQueryOptionalQueryErrorCarriesReason(t *testing.T) {

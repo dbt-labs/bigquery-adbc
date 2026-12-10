@@ -91,7 +91,8 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 	// If we use the optional job creation mode and it returns a job, we can and should skip creating a read session; instead we directly read from the default stream
 	var readRowsFastPath bool
 
-	if !query.DryRun && query.JobCreationMode != nil && *query.JobCreationMode == bigquery.JobCreationModeOptional {
+	// ExecuteUpdate always inserts a job so that DML can always be cancelled.
+	if !executeUpdate && !query.DryRun && query.JobCreationMode != nil && *query.JobCreationMode == bigquery.JobCreationModeOptional {
 		// The behavior here is very muddled; the public API documentation doesn't really actually document much. Reference used instead:
 		// https://github.com/googleapis/google-cloud-python/blob/1857302d5c602087b9a782c62694c33013eb77ea/packages/google-cloud-bigquery/google/cloud/bigquery/table.py#L2306
 		resp, err := query.TryRead(ctx)

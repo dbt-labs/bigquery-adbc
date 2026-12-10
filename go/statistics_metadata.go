@@ -51,6 +51,10 @@ func (q *queryResponseSchemaEnhancer) GetMetadata(m map[string]string) error {
 	if q.resp.JobCreationReason != nil {
 		m["BIGQUERY:job_creation_reason"] = q.resp.JobCreationReason.Code
 	}
+	if q.resp.JobReference == nil {
+		// A promoted result gets the job ID from its job statistics instead.
+		addStringMetadata(m, MetadataKeyBigqueryQueryID, "", q.resp.QueryId)
+	}
 	addIntMetadata(m, "BIGQUERY:statistics:query:total_bytes_billed", "", q.resp.TotalBytesBilled)
 	addIntMetadata(m, "BIGQUERY:statistics:query:total_bytes_processed", "", q.resp.TotalBytesProcessed)
 	addBoolMetadata(m, "BIGQUERY:statistics:query:cache_hit", "", q.resp.CacheHit)

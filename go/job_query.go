@@ -92,6 +92,14 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 	// If we use the optional job creation mode and it returns a job, we can and should skip creating a read session; instead we directly read from the default stream
 	var readRowsFastPath bool
 
+	// Whichever path creates the job registers it here, so Cancel can find it
+	var activeJob *jobCancellation
+	defer func() {
+		if activeJob != nil {
+			st.finishJob(ctx, logger, activeJob)
+		}
+	}()
+
 	// jobs.query has no field for a caller-supplied job ID, so an explicit
 	// one forces the jobs.insert path below. ExecuteUpdate always inserts a
 	// job so that DML can always be cancelled.
@@ -105,6 +113,13 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 
 		enhancer = &queryResponseSchemaEnhancer{resp: resp}
 		if jr := resp.JobReference; jr != nil {
+			// The query created a job anyway, so that is the job Cancel has to
+			// target. Register it before the lookup below, which can block.
+			activeJob = st.beginJob(st.cnxn.client, &bigquery.JobIDConfig{
+				JobID:     jr.JobId,
+				ProjectID: jr.ProjectId,
+				Location:  jr.Location,
+			})
 			// query created a job. we need to materialize the job from the API; the info in the response isn't enough to construct the job object ourselves
 			job, err = client.JobFromProject(ctx, jr.ProjectId, jr.JobId, jr.Location)
 			if err != nil {
@@ -141,10 +156,11 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 		// no API response => fast path was not attempted, create a job below
 	}
 
-	// N.B. this may assign a job ID. We can't do this above as assigning our own job ID disables the fast path
-	query.JobID = cmp.Or(st.jobID, query.JobID)
-	activeJob := st.beginJob(st.cnxn.client, &query.JobIDConfig)
-	defer st.finishJob(ctx, logger, activeJob)
+	if activeJob == nil {
+		// N.B. this may assign a job ID. We can't do this above as assigning our own job ID disables the fast path
+		query.JobID = cmp.Or(st.jobID, query.JobID)
+		activeJob = st.beginJob(st.cnxn.client, &query.JobIDConfig)
+	}
 
 	if job == nil {
 		// we may already have a job if the fast path was attempted above
@@ -175,8 +191,8 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 		if err != nil {
 			return nil, nil, "", -1, errToAdbcErr(adbc.StatusInternal, err, "run query")
 		}
-		activeJob.setJob(job)
 	}
+	activeJob.setJob(job)
 	jobID := job.ID()
 
 	// The project id, location, and job id are all URL-safe:

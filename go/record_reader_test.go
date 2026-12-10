@@ -973,6 +973,57 @@ func TestRunQueryFailedJobCarriesErrorReason(t *testing.T) {
 	}
 }
 
+// The client skips jobs.query when a job timeout is set, so the query runs as
+// a job instead.
+func TestRunQueryOptionalWithJobTimeoutRunsJob(t *testing.T) {
+	var queries, inserts atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		job := func(id string) string {
+			return fmt.Sprintf(`{"configuration":{"query":{"query":"SELECT 1"}},"jobReference":{"projectId":"p","jobId":%q},"statistics":{"query":{"statementType":"UPDATE"}},"status":{"state":"DONE"}}`, id)
+		}
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/bigquery/v2/projects/p/queries":
+			queries.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		case r.Method == http.MethodPost && r.URL.Path == "/bigquery/v2/projects/p/jobs":
+			inserts.Add(1)
+			var body bq.Job
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.JobReference == nil {
+				t.Errorf("decode jobs.insert body: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_, _ = fmt.Fprint(w, job(body.JobReference.JobId))
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/bigquery/v2/projects/p/jobs/"):
+			_, _ = fmt.Fprint(w, job(path.Base(r.URL.Path)))
+		default:
+			t.Errorf("unexpected BigQuery request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := bigquery.NewClient(
+		context.Background(),
+		"p",
+		option.WithEndpoint(srv.URL+"/bigquery/v2/"),
+		option.WithHTTPClient(srv.Client()),
+		option.WithoutAuthentication(),
+	)
+	require.NoError(t, err)
+	defer client.Close()
+
+	query := client.Query("SELECT 1")
+	mode := bigquery.JobCreationModeOptional
+	query.JobCreationMode = &mode
+	query.JobTimeout = time.Minute
+	_, _, _, _, err = runQuery(context.Background(), quietLogger(), client, query, false, &statement{cnxn: &connectionImpl{client: client}})
+	require.NoError(t, err)
+	assert.EqualValues(t, 0, queries.Load())
+	assert.EqualValues(t, 1, inserts.Load())
+}
+
 func TestRunQueryOptionalWithoutArrowRunsJob(t *testing.T) {
 	var queries, inserts atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

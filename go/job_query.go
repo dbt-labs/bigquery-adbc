@@ -111,47 +111,51 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 			return nil, nil, "", -1, queryErrToAdbcErr(err)
 		}
 
-		enhancer = &queryResponseSchemaEnhancer{resp: resp}
-		if jr := resp.JobReference; jr != nil {
-			// The query created a job anyway, so that is the job Cancel has to
-			// target. Register it before the lookup below, which can block.
-			activeJob = st.beginJob(st.cnxn.client, &bigquery.JobIDConfig{
-				JobID:     jr.JobId,
-				ProjectID: jr.ProjectId,
-				Location:  jr.Location,
-			})
-			// query created a job. we need to materialize the job from the API; the info in the response isn't enough to construct the job object ourselves
-			job, err = client.JobFromProject(ctx, jr.ProjectId, jr.JobId, jr.Location)
-			if err != nil {
-				return nil, nil, "", -1, errToAdbcErr(adbc.StatusInternal, err, "get job from query response")
-			}
-			// TODO(lidavidm): it is possible to get an inline response here - we could return it to optimize time-to-first-row
-			readRowsFastPath = true
-		} else if resp != nil {
-			if !resp.JobComplete {
-				// TODO: is it possible to get here? It would mean no job was created, but the query is incomplete.
-				// The Python SDK above does not handle this - it only uses the Storage Read API to fetch remaining results
-				return nil, nil, "", -1, adbc.Error{
-					Code: adbc.StatusInternal,
-					Msg:  "[bq] no job but query is not complete (Google backend error?)",
-				}
-			}
-
-			if resp.ArrowSchema != nil && resp.ArrowRecordBatch != nil {
-				schema := bigquery.BqToSchema(resp.Schema)
-				it, err := newInlineArrowIterator(schema, resp.ArrowSchema, resp.ArrowRecordBatch)
+		// TryRead skips jobs.query and returns no response when the query sets
+		// something jobs.query cannot carry, such as a job timeout.
+		if resp != nil {
+			enhancer = &queryResponseSchemaEnhancer{resp: resp}
+			if jr := resp.JobReference; jr != nil {
+				// The query created a job anyway, so that is the job Cancel has to
+				// target. Register it before the lookup below, which can block.
+				activeJob = st.beginJob(st.cnxn.client, &bigquery.JobIDConfig{
+					JobID:     jr.JobId,
+					ProjectID: jr.ProjectId,
+					Location:  jr.Location,
+				})
+				// query created a job. we need to materialize the job from the API; the info in the response isn't enough to construct the job object ourselves
+				job, err = client.JobFromProject(ctx, jr.ProjectId, jr.JobId, jr.Location)
 				if err != nil {
-					return nil, nil, "", -1, errToAdbcErr(adbc.StatusInternal, err, "create inline Arrow iterator")
+					return nil, nil, "", -1, errToAdbcErr(adbc.StatusInternal, err, "get job from query response")
 				}
-				return it, enhancer, "", int64(resp.TotalRows), nil
-			}
+				// TODO(lidavidm): it is possible to get an inline response here - we could return it to optimize time-to-first-row
+				readRowsFastPath = true
+			} else {
+				if !resp.JobComplete {
+					// TODO: is it possible to get here? It would mean no job was created, but the query is incomplete.
+					// The Python SDK above does not handle this - it only uses the Storage Read API to fetch remaining results
+					return nil, nil, "", -1, adbc.Error{
+						Code: adbc.StatusInternal,
+						Msg:  "[bq] no job but query is not complete (Google backend error?)",
+					}
+				}
 
-			// The rows came back without inline Arrow, which is what the
-			// "struct_encoding" case looks like
-			// (adbc-drivers/bigquery#280). This path never runs DML, so
-			// running the query again as a job is safe.
-			logger.WarnContext(ctx, "jobless query returned no inline Arrow results, running it as a job", "query_id", resp.QueryId)
-			enhancer = nil
+				if resp.ArrowSchema != nil && resp.ArrowRecordBatch != nil {
+					schema := bigquery.BqToSchema(resp.Schema)
+					it, err := newInlineArrowIterator(schema, resp.ArrowSchema, resp.ArrowRecordBatch)
+					if err != nil {
+						return nil, nil, "", -1, errToAdbcErr(adbc.StatusInternal, err, "create inline Arrow iterator")
+					}
+					return it, enhancer, "", int64(resp.TotalRows), nil
+				}
+
+				// The rows came back without inline Arrow, which is what the
+				// "struct_encoding" case looks like
+				// (adbc-drivers/bigquery#280). This path never runs DML, so
+				// running the query again as a job is safe.
+				logger.WarnContext(ctx, "jobless query returned no inline Arrow results, running it as a job", "query_id", resp.QueryId)
+				enhancer = nil
+			}
 		}
 		// no API response => fast path was not attempted, create a job below
 	}

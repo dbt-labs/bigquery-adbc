@@ -25,6 +25,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -225,6 +226,7 @@ type acceptedJobServer struct {
 	dropInsertResponse bool
 	accepted           chan string
 	cancelled          chan string
+	queried            atomic.Int64
 }
 
 func newAcceptedJobServer(t *testing.T) *acceptedJobServer {
@@ -261,6 +263,9 @@ func (s *acceptedJobServer) jobResource(jobID, state string) string {
 
 func (s *acceptedJobServer) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	if strings.HasSuffix(r.URL.Path, "/queries") {
+		s.queried.Add(1)
+	}
 	path := strings.TrimPrefix(r.URL.Path, "/bigquery/v2/projects/"+s.projectID+"/jobs")
 	if r.Method == http.MethodPost && path == "" {
 		var body struct {
@@ -361,4 +366,24 @@ func TestRunQueryUsesFreshGeneratedJobID(t *testing.T) {
 
 func connectionBaseForCancellationTest() driverbase.ConnectionImplBase {
 	return driverbase.ConnectionImplBase{Logger: quietLogger()}
+}
+
+// ExecuteUpdate must insert a job even in OPTIONAL mode, so DML can always be
+// cancelled.
+func TestExecuteUpdateOptionalInsertsJob(t *testing.T) {
+	srv := newAcceptedJobServer(t)
+	defer srv.close()
+	client, err := srv.client()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, client.Close()) }()
+
+	mode := cloudbigquery.JobCreationModeOptional
+	st := &statement{
+		cnxn:        &connectionImpl{client: client, ConnectionImplBase: connectionBaseForCancellationTest()},
+		queryConfig: cloudbigquery.QueryConfig{Q: "UPDATE test SET value = 1", JobCreationMode: &mode},
+	}
+	_, err = st.ExecuteUpdate(context.Background())
+	require.NoError(t, err)
+	require.Zero(t, srv.queried.Load(), "ExecuteUpdate sent jobs.query")
+	require.Len(t, srv.accepted, 1, "ExecuteUpdate did not send jobs.insert")
 }

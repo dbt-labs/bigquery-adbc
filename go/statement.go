@@ -67,6 +67,9 @@ type statement struct {
 	// Currently option-storage only; see FINDINGS for the TODO.
 	linkFailedJob bool
 
+	jobID              string
+	jobCreationTimeout time.Duration
+
 	// Route through a secondary bigquery.Client whose Storage Read API is
 	// NOT enabled. Required for queries that reference pseudo-columns like
 	// _PARTITIONDATE or _PARTITIONTIME, which return null over Storage.
@@ -184,6 +187,8 @@ func (st *statement) GetOption(ctx context.Context, key string) (string, error) 
 		}
 	case OptionQueryParameterMode:
 		return st.parameterMode, nil
+	case OptionQueryJobID:
+		return st.jobID, nil
 	case OptionQueryDestinationTable:
 		return tableToString(st.queryConfig.Dst), nil
 	case OptionQueryDefaultProjectID:
@@ -306,6 +311,8 @@ func (st *statement) GetOptionInt(ctx context.Context, key string) (int64, error
 		return st.queryConfig.MaxBytesBilled, nil
 	case OptionQueryJobTimeout:
 		return st.queryConfig.JobTimeout.Milliseconds(), nil
+	case OptionQueryJobCreationTimeout:
+		return st.jobCreationTimeout.Milliseconds(), nil
 	case OptionQueryResultBufferSize:
 		return int64(st.resultRecordBufferSize), nil
 	case OptionQueryPrefetchConcurrency:
@@ -374,6 +381,8 @@ func (st *statement) SetOption(ctx context.Context, key string, v string) error 
 				return err
 			}
 		}
+	case OptionQueryJobID:
+		st.jobID = v
 	case OptionQueryDefaultProjectID:
 		st.queryConfig.DefaultProjectID = v
 	case OptionQueryDefaultDatasetID:
@@ -561,6 +570,8 @@ func (st *statement) SetOptionInt(ctx context.Context, key string, value int64) 
 		st.queryConfig.MaxBytesBilled = value
 	case OptionQueryJobTimeout:
 		st.queryConfig.JobTimeout = time.Duration(value) * time.Millisecond
+	case OptionQueryJobCreationTimeout:
+		st.jobCreationTimeout = time.Duration(value) * time.Millisecond
 	case OptionQueryResultBufferSize:
 		st.resultRecordBufferSize = int(value)
 		return nil
@@ -625,10 +636,15 @@ func (st *statement) ExecuteQuery(ctx context.Context) (array.RecordReader, int6
 			Msg:  "[bq] cannot execute without a query",
 			Code: adbc.StatusInvalidState,
 		}
+	case st.jobID != "" && st.params != nil:
+		return nil, -1, adbc.Error{
+			Msg:  fmt.Sprintf("[bq] %s cannot be used with bound parameters", OptionQueryJobID),
+			Code: adbc.StatusInvalidState,
+		}
 	}
 
 	ctx = context.WithValue(ctx, ContextKeyUseStorageApiDisabledClient, st.useStorageApiDisabledClient)
-	rr, totalRows, err := newRecordReader(ctx, st.cnxn.Logger, st.queryClient(), st.query(), st.params, st.parameterMode, st.cnxn.Alloc, st.resultRecordBufferSize, st.prefetchConcurrency, st.linkFailedJob)
+	rr, totalRows, err := newRecordReader(ctx, st.cnxn.Logger, st.queryClient(), st.query(), st.params, st.parameterMode, st.cnxn.Alloc, st.resultRecordBufferSize, st.prefetchConcurrency, queryRunOptions{linkFailedJob: st.linkFailedJob, jobID: st.jobID, jobCreationTimeout: st.jobCreationTimeout})
 	st.params = nil
 	return rr, totalRows, err
 }
@@ -642,8 +658,15 @@ func (st *statement) ExecuteUpdate(ctx context.Context) (int64, error) {
 	}
 
 	ctx = context.WithValue(ctx, ContextKeyUseStorageApiDisabledClient, st.useStorageApiDisabledClient)
+	if st.jobID != "" && st.params != nil {
+		return -1, adbc.Error{
+			Msg:  fmt.Sprintf("[bq] %s cannot be used with bound parameters", OptionQueryJobID),
+			Code: adbc.StatusInvalidState,
+		}
+	}
+	opts := queryRunOptions{executeUpdate: true, linkFailedJob: st.linkFailedJob, jobID: st.jobID, jobCreationTimeout: st.jobCreationTimeout}
 	if st.params == nil {
-		_, _, totalRows, err := runQuery(ctx, st.cnxn.Logger, st.queryClient(), st.query(), true, st.linkFailedJob, st.cnxn.Alloc)
+		_, _, totalRows, err := runQuery(ctx, st.cnxn.Logger, st.queryClient(), st.query(), opts, st.cnxn.Alloc)
 		if err != nil {
 			return -1, err
 		}
@@ -665,7 +688,7 @@ func (st *statement) ExecuteUpdate(ctx context.Context) (int64, error) {
 					st.queryConfig.Parameters = parameters
 				}
 
-				_, _, currentRows, err := runQuery(ctx, st.cnxn.Logger, st.queryClient(), st.query(), true, st.linkFailedJob, st.cnxn.Alloc)
+				_, _, currentRows, err := runQuery(ctx, st.cnxn.Logger, st.queryClient(), st.query(), opts, st.cnxn.Alloc)
 				if err != nil {
 					return -1, err
 				}

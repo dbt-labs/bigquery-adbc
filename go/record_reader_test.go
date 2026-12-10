@@ -207,6 +207,53 @@ func TestQueryResponseQueryID(t *testing.T) {
 	assert.Equal(t, "job-abc", promoted[MetadataKeyBigqueryQueryID])
 }
 
+func TestQueryResponseMetadataMatchesJobKeys(t *testing.T) {
+	resp := &bq.QueryResponse{
+		StatementType:       "SELECT",
+		TotalBytesBilled:    2048,
+		TotalBytesProcessed: 4096,
+		CacheHit:            true,
+		NumDmlAffectedRows:  6,
+		TotalSlotMs:         12,
+		CreationTime:        1767323045000,
+		StartTime:           1767323046000,
+		EndTime:             1767323047000,
+		SessionInfo:         &bq.SessionInfo{SessionId: "session-id"},
+		DmlStats:            &bq.DmlStatistics{InsertedRowCount: 1},
+	}
+	m := make(map[string]string)
+	require.NoError(t, (&queryResponseSchemaEnhancer{resp: resp}).GetMetadata(m))
+	for key, want := range map[string]string{
+		"BIGQUERY:statistics:query:statement_type":        "SELECT",
+		"BIGQUERY:Statistics:Query:StatementType":         "SELECT",
+		"BIGQUERY:statistics:query:total_bytes_billed":    "2048",
+		"BIGQUERY:Statistics:Query:TotalBytesBilled":      "2048",
+		"BIGQUERY:statistics:total_bytes_processed":       "4096",
+		"BIGQUERY:Statistics:TotalBytesProcessed":         "4096",
+		"BIGQUERY:statistics:query:total_bytes_processed": "4096",
+		"BIGQUERY:Statistics:Query:TotalBytesProcessed":   "4096",
+		"BIGQUERY:statistics:query:cache_hit":             "true",
+		"BIGQUERY:Statistics:Query:CacheHit":              "true",
+		"BIGQUERY:statistics:query:num_dml_affected_rows": "6",
+		"BIGQUERY:Statistics:Query:NumDMLAffectedRows":    "6",
+		"BIGQUERY:statistics:query:slot_millis":           "12",
+		"BIGQUERY:Statistics:Query:SlotMillis":            "12",
+	} {
+		assert.Equal(t, want, m[key], key)
+	}
+	for _, key := range []string{
+		"BIGQUERY:Statistics:CreationTime",
+		"BIGQUERY:Statistics:StartTime",
+		"BIGQUERY:Statistics:EndTime",
+		"BIGQUERY:Statistics:SessionInfo",
+		"BIGQUERY:statistics:query:dml_stats",
+		"BIGQUERY:Statistics:Query:DMLStats",
+	} {
+		assert.NotEmpty(t, m[key], key)
+	}
+	assert.Equal(t, m["BIGQUERY:statistics:creation_time"], m["BIGQUERY:Statistics:CreationTime"])
+}
+
 func sampleJobStatistics() *bigquery.JobStatistics {
 	return &bigquery.JobStatistics{
 		CreationTime:           time.Date(2026, 1, 2, 3, 4, 5, 6, time.UTC),

@@ -121,6 +121,10 @@ const (
 	OptionQueryDryRun                  = "bigquery.query.dry_run"
 	OptionQueryCreateSession           = "bigquery.query.create_session"
 	OptionQueryJobTimeout              = "bigquery.query.job_timeout"
+	OptionQueryJobCreationTimeout      = "bigquery.query.job_creation_timeout"
+	// OptionQueryJobID sets the job ID. Executing again with the same ID
+	// returns the existing job instead of running the query twice.
+	OptionQueryJobID = "bigquery.query.job_id"
 	// OptionQueryReservation specifies the BigQuery reservation to use for query
 	// execution. The value must be a full reservation resource path of the form
 	// "projects/<project>/locations/<location>/reservations/<reservation>".
@@ -346,6 +350,8 @@ var (
 		"adbc.bigquery.sql.query.disable_flattened_results":   OptionQueryDisableFlattenedResults,
 		"adbc.bigquery.sql.query.disable_query_cache":         OptionQueryDisableQueryCache,
 		"adbc.bigquery.sql.query.dry_run":                     OptionQueryDryRun,
+		"adbc.bigquery.sql.query.job_creation_timeout":        OptionQueryJobCreationTimeout,
+		"adbc.bigquery.sql.query.job_id":                      OptionQueryJobID,
 		"adbc.bigquery.sql.query.job_timeout":                 OptionQueryJobTimeout,
 		"adbc.bigquery.sql.query.max_billing_tier":            OptionQueryMaxBillingTier,
 		"adbc.bigquery.sql.query.max_bytes_billed":            OptionQueryMaxBytesBilled,
@@ -526,3 +532,7 @@ func stringToCustomUserAgent(value string) string {
 // reports as done and failed, so a client can tell it is safe to submit a new
 // job.
 const ErrorDetailJobErrorReason = "adbc.bigquery.job.error_reason"
+
+// ErrorDetailJobCreationTimeoutJobID is the ID of a query job whose creation
+// timed out. The job may exist, so a client retries with OptionQueryJobID.
+const ErrorDetailJobCreationTimeoutJobID = "adbc.bigquery.job.creation_timeout_job_id"

@@ -2142,6 +2142,7 @@ func (suite *BigQueryTests) TestOldOptionNames() {
 		"adbc.bigquery.sql.query.max_billing_tier",
 		"adbc.bigquery.sql.query.max_bytes_billed",
 		"adbc.bigquery.sql.query.job_timeout",
+		"adbc.bigquery.sql.query.job_creation_timeout",
 		"adbc.bigquery.sql.query.result_buffer_size",
 		"adbc.bigquery.sql.query.prefetch_concurrency",
 	} {
@@ -2174,6 +2175,7 @@ func (suite *BigQueryTests) TestOldOptionNames() {
 		{k: "adbc.bigquery.sql.query.use_legacy_sql", v: "true"},
 		{k: "adbc.bigquery.sql.query.dry_run", v: "true"},
 		{k: "adbc.bigquery.sql.query.create_session", v: "true"},
+		{k: "adbc.bigquery.sql.query.job_id", v: "adbc-1"},
 	} {
 		suite.Run("string/"+o.k, func() {
 			suite.NoError(stmtGS.SetOption(ctx, o.k, o.v))

@@ -970,3 +970,63 @@ func TestRunQueryFailedJobCarriesErrorReason(t *testing.T) {
 		})
 	}
 }
+
+func TestRunQueryOptionalQueryErrorCarriesReason(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		reason  string
+		timeout time.Duration
+		want    adbc.Status
+	}{
+		{name: "invalid query", status: http.StatusBadRequest, reason: "invalidQuery", want: adbc.StatusInvalidArgument},
+		{name: "access denied", status: http.StatusForbidden, reason: "accessDenied", want: adbc.StatusUnauthorized},
+		// The client retries a backend error until the context ends.
+		{name: "backend error", status: http.StatusInternalServerError, reason: "backendError", timeout: 100 * time.Millisecond, want: adbc.StatusTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method != http.MethodPost || r.URL.Path != "/bigquery/v2/projects/p/queries" {
+					t.Errorf("unexpected BigQuery request: %s %s", r.Method, r.URL.Path)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = fmt.Fprintf(w, `{"error":{"code":%d,"message":"injected","errors":[{"reason":%q,"message":"injected"}]}}`, tc.status, tc.reason)
+			}))
+			defer srv.Close()
+
+			client, err := bigquery.NewClient(
+				context.Background(),
+				"p",
+				option.WithEndpoint(srv.URL+"/bigquery/v2/"),
+				option.WithHTTPClient(srv.Client()),
+				option.WithoutAuthentication(),
+			)
+			require.NoError(t, err)
+			defer client.Close()
+
+			ctx := context.Background()
+			if tc.timeout > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, tc.timeout)
+				defer cancel()
+			}
+			query := client.Query("SELECT 1")
+			mode := bigquery.JobCreationModeOptional
+			query.JobCreationMode = &mode
+			_, _, _, _, err = runQuery(ctx, quietLogger(), client, query, false, &statement{cnxn: &connectionImpl{client: client}})
+
+			var adbcErr adbc.Error
+			require.ErrorAs(t, err, &adbcErr)
+			assert.Equal(t, tc.want, adbcErr.Code)
+			var reasons []string
+			for _, detail := range adbcErr.Details {
+				if detail.Key() == ErrorDetailJobErrorReason {
+					value, _ := detail.Serialize()
+					reasons = append(reasons, string(value))
+				}
+			}
+			assert.Equal(t, []string{tc.reason}, reasons)
+		})
+	}
+}

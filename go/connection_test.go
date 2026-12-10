@@ -17,6 +17,7 @@ package bigquery
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -34,6 +35,8 @@ import (
 	"cloud.google.com/go/bigquery"
 	"github.com/adbc-drivers/driverbase-go/driverbase"
 	"github.com/apache/arrow-adbc/go/adbc"
+	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
@@ -436,5 +439,73 @@ func TestImpersonationUsesConfiguredAuthAsSource(t *testing.T) {
 	}
 	if got, _ := gotAuth.Load().(string); got != "Bearer user-token" {
 		t.Fatalf("expected generateAccessToken to be called with the user's token, got Authorization %q", got)
+	}
+}
+
+// A connection with a project but no dataset sends no default dataset, because
+// BigQuery rejects a dataset reference with an empty dataset ID.
+func TestQueriesSendDefaultDatasetOnlyWhenSet(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		dataset string
+		want    map[string]string
+	}{
+		{name: "no dataset"},
+		{name: "dataset", dataset: "d", want: map[string]string{"projectId": "p", "datasetId": "d"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var inserted []map[string]string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				jobID := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/bigquery/v2/projects/p/jobs":
+					var job struct {
+						Configuration struct {
+							Query struct {
+								DefaultDataset map[string]string `json:"defaultDataset"`
+							} `json:"query"`
+						} `json:"configuration"`
+						JobReference struct {
+							JobID string `json:"jobId"`
+						} `json:"jobReference"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&job); err != nil {
+						t.Errorf("decode submitted job: %v", err)
+					}
+					inserted = append(inserted, job.Configuration.Query.DefaultDataset)
+					jobID = job.JobReference.JobID
+					fallthrough
+				case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/jobs/"):
+					_, _ = fmt.Fprintf(w, `{"configuration":{"query":{"query":"SELECT 1"}},"jobReference":{"projectId":"p","jobId":%q},"statistics":{"query":{"statementType":"SELECT"}},"status":{"state":"DONE"}}`, jobID)
+				default:
+					t.Errorf("unexpected BigQuery request: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusInternalServerError)
+				}
+			}))
+			defer srv.Close()
+
+			ctx := context.Background()
+			client, err := bigquery.NewClient(ctx, "p", option.WithEndpoint(srv.URL+"/bigquery/v2/"), option.WithHTTPClient(srv.Client()), option.WithoutAuthentication())
+			require.NoError(t, err)
+			defer client.Close()
+
+			cnxn := &connectionImpl{
+				ConnectionImplBase: driverbase.ConnectionImplBase{Alloc: memory.DefaultAllocator, Logger: slog.New(slog.DiscardHandler)},
+				client:             client,
+				catalog:            "p",
+				dbSchema:           tc.dataset,
+			}
+			_, err = cnxn.exec(ctx, "SELECT 1", nil)
+			require.NoError(t, err)
+
+			stmt, err := cnxn.NewStatement(ctx)
+			require.NoError(t, err)
+			require.NoError(t, stmt.SetSqlQuery(ctx, "SELECT 1"))
+			_, err = stmt.ExecuteUpdate(ctx)
+			require.NoError(t, err)
+
+			assert.Equal(t, []map[string]string{tc.want, tc.want}, inserted)
+		})
 	}
 }

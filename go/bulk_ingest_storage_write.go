@@ -110,6 +110,10 @@ func (impl *storageWriteBulkIngestImpl) Init(ctx context.Context) error {
 	if catalog == "" {
 		catalog = impl.queryConfig.DefaultProjectID
 	}
+	if catalog == "" {
+		// The connection has a project but no dataset.
+		catalog = impl.client.Project()
+	}
 	schema := impl.options.SchemaName
 	if schema == "" {
 		schema = impl.queryConfig.DefaultDatasetID

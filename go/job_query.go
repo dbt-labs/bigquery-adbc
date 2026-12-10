@@ -120,20 +120,23 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 					Code: adbc.StatusInternal,
 					Msg:  "[bq] no job but query is not complete (Google backend error?)",
 				}
-			} else if resp.ArrowSchema == nil || resp.ArrowRecordBatch == nil {
-				// TODO(adbc-drivers/bigquery#280): handle the "struct_encoding" case
-				return nil, nil, "", -1, adbc.Error{
-					Code: adbc.StatusInternal,
-					Msg:  "[bq] no job but query is complete but no results",
-				}
 			}
 
-			schema := bigquery.BqToSchema(resp.Schema)
-			it, err := newInlineArrowIterator(schema, resp.ArrowSchema, resp.ArrowRecordBatch)
-			if err != nil {
-				return nil, nil, "", -1, errToAdbcErr(adbc.StatusInternal, err, "create inline Arrow iterator")
+			if resp.ArrowSchema != nil && resp.ArrowRecordBatch != nil {
+				schema := bigquery.BqToSchema(resp.Schema)
+				it, err := newInlineArrowIterator(schema, resp.ArrowSchema, resp.ArrowRecordBatch)
+				if err != nil {
+					return nil, nil, "", -1, errToAdbcErr(adbc.StatusInternal, err, "create inline Arrow iterator")
+				}
+				return it, enhancer, "", int64(resp.TotalRows), nil
 			}
-			return it, enhancer, "", int64(resp.TotalRows), nil
+
+			// The rows came back without inline Arrow, which is what the
+			// "struct_encoding" case looks like
+			// (adbc-drivers/bigquery#280). This path never runs DML, so
+			// running the query again as a job is safe.
+			logger.WarnContext(ctx, "jobless query returned no inline Arrow results, running it as a job", "query_id", resp.QueryId)
+			enhancer = nil
 		}
 		// no API response => fast path was not attempted, create a job below
 	}

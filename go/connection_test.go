@@ -17,11 +17,13 @@ package bigquery
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -29,6 +31,8 @@ import (
 
 	"cloud.google.com/go/bigquery"
 	"github.com/adbc-drivers/driverbase-go/driverbase"
+	"github.com/apache/arrow-adbc/go/adbc"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/api/option"
 )
 
@@ -148,6 +152,45 @@ func TestStatementSetGetOptionReservation(t *testing.T) {
 	}
 	if got != "" {
 		t.Fatalf("expected empty after clear, got %q", got)
+	}
+}
+
+func TestIntOptionsAcceptStringValues(t *testing.T) {
+	ctx := context.Background()
+
+	// A value past int32 confirms the 64-bit parse width for every key.
+	const want = int64(5_000_000_000)
+	for _, tc := range []struct {
+		name string
+		opts interface {
+			SetOption(context.Context, string, string) error
+			GetOptionInt(context.Context, string) (int64, error)
+		}
+		keys []string
+	}{
+		{"statement", &statement{}, []string{
+			OptionQueryMaxBillingTier, OptionQueryMaxBytesBilled, OptionQueryJobTimeout,
+			OptionQueryResultBufferSize, OptionQueryPrefetchConcurrency,
+			OptionIntDataprocReqPoolingTimeout,
+		}},
+		{"connection", &connectionImpl{}, []string{
+			OptionQueryResultBufferSize, OptionQueryPrefetchConcurrency,
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, key := range tc.keys {
+				require.NoError(t, tc.opts.SetOption(ctx, key, strconv.FormatInt(want, 10)))
+				got, err := tc.opts.GetOptionInt(ctx, key)
+				require.NoError(t, err)
+				require.Equal(t, want, got)
+
+				err = tc.opts.SetOption(ctx, key, "not-a-number")
+				var adbcErr adbc.Error
+				require.ErrorAs(t, err, &adbcErr)
+				require.Equal(t, adbc.StatusInvalidArgument, adbcErr.Code)
+				require.Equal(t, fmt.Sprintf("[bq] could not parse 'not-a-number' as int for option '%s'", key), adbcErr.Msg)
+			}
+		})
 	}
 }
 

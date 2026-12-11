@@ -25,6 +25,7 @@ package bigquery_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -567,6 +568,20 @@ func (t *bigQueryConnectionTests) TestMetadataGetObjectsColumns() {
 
 func (t *bigQueryConnectionTests) TestMetadataGetObjectsColumnsXdbc() {
 	t.T().SkipNow()
+}
+
+// Unfiltered statistics read every table in the project, so filter to the
+// test dataset.
+func (t *bigQueryConnectionTests) TestMetadataGetStatistics() {
+	q := t.Quirks.(*BigQueryQuirks)
+	ctx := context.Background()
+	cnxn, err := t.DB.Open(ctx)
+	t.Require().NoError(err)
+	defer testutil.CheckedCloseWithContext(t.T(), cnxn, context.Background())
+
+	reader, err := cnxn.(adbc.ConnectionGetStatistics).GetStatistics(ctx, &q.catalogName, &q.schemaName, nil, true)
+	t.Require().NoError(err)
+	defer reader.Release()
 }
 
 func TestValidation(t *testing.T) {
@@ -1765,7 +1780,7 @@ func (suite *BigQueryTests) TestMetadataGetObjectsColumnsXdbc() {
 		}
 	)
 
-	rdr, err := suite.cnxn.GetObjects(suite.ctx, adbc.ObjectDepthColumns, nil, nil, nil, nil, nil)
+	rdr, err := suite.cnxn.GetObjects(suite.ctx, adbc.ObjectDepthColumns, &suite.Quirks.catalogName, &suite.Quirks.schemaName, nil, nil, nil)
 	suite.Require().NoError(err)
 	defer rdr.Release()
 
@@ -2711,11 +2726,21 @@ func (suite *BigQueryTests) TestMetadataGetObjectsSkipOptions() {
 	suite.Require().NoError(status.Err())
 	config, err := job.Config()
 	suite.Require().NoError(err)
-	result := config.(*bigquery.QueryConfig).Dst
-	suite.Require().NotNil(result, "the query has no destination table")
-	suite.Require().Regexp(`^_[0-9a-f]{40}$`, result.DatasetID)
-	suite.Require().True(strings.HasPrefix(result.TableID, "anon"), "query result table %s", result.TableID)
-	resultTable := result.DatasetID + "." + result.TableID
+	cached := config.(*bigquery.QueryConfig).Dst
+	suite.Require().NotNil(cached, "the query has no destination table")
+	suite.Require().Regexp(`^_[0-9a-f]{40}$`, cached.DatasetID)
+	suite.Require().True(strings.HasPrefix(cached.TableID, "anon"), "query result table %s", cached.TableID)
+
+	// The real result dataset holds every result cached for the account, and
+	// listing it pages through all of them. List a dataset named the same way.
+	resultDataset := fmt.Sprintf("_%x", sha1.Sum([]byte(suite.Quirks.schemaName)))
+	suite.Require().NoError(client.Dataset(resultDataset).Create(ctx, nil))
+	defer func() {
+		suite.NoError(client.Dataset(resultDataset).DeleteWithContents(context.Background()))
+	}()
+	result := client.Dataset(resultDataset).Table(cached.TableID)
+	suite.Require().NoError(result.Create(ctx, &bigquery.TableMetadata{Schema: schema}))
+	resultTable := resultDataset + "." + result.TableID
 
 	for _, tc := range []struct {
 		option string

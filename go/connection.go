@@ -979,11 +979,9 @@ func (c *connectionImpl) SetOptionInt(ctx context.Context, key string, value int
 	key = remapOption(key)
 	switch key {
 	case OptionQueryResultBufferSize:
-		c.resultRecordBufferSize = int(value)
-		return nil
+		return setBoundedIntOption(key, value, 0, &c.resultRecordBufferSize)
 	case OptionQueryPrefetchConcurrency:
-		c.prefetchConcurrency = int(value)
-		return nil
+		return setBoundedIntOption(key, value, 1, &c.prefetchConcurrency)
 	default:
 		return c.ConnectionImplBase.SetOptionInt(ctx, key, value)
 	}

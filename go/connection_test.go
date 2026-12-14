@@ -194,6 +194,36 @@ func TestIntOptionsAcceptStringValues(t *testing.T) {
 	}
 }
 
+func TestIntOptionsRejectInvalidRange(t *testing.T) {
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name string
+		opts interface {
+			SetOption(context.Context, string, string) error
+		}
+	}{
+		{"statement", &statement{}},
+		{"connection", &connectionImpl{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, bad := range []struct {
+				key   string
+				value string
+			}{
+				{OptionQueryResultBufferSize, "-1"},
+				{OptionQueryPrefetchConcurrency, "0"},
+				{OptionQueryPrefetchConcurrency, "-1"},
+			} {
+				err := tc.opts.SetOption(ctx, bad.key, bad.value)
+				var adbcErr adbc.Error
+				require.ErrorAsf(t, err, &adbcErr, "%s=%s", bad.key, bad.value)
+				require.Equalf(t, adbc.StatusInvalidArgument, adbcErr.Code, "%s=%s", bad.key, bad.value)
+			}
+		})
+	}
+}
+
 // TestImpersonationUsesConfiguredAuthAsSource checks that the IAM
 // generateAccessToken call is made with the credentials selected by the auth
 // type, not Application Default Credentials.

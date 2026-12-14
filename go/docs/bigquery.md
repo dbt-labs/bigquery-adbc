@@ -317,7 +317,7 @@ The BigQuery driver supports using the [Storage Write API](https://docs.cloud.go
 `bigquery.query.prefetch_concurrency`
 : **Type:** integer. **Default:** 10
 
-  This option currently has no effect (unless you set it to 0, which will cause the reader to hang).
+  This option currently has no effect. Must be a positive integer.
 
 `bigquery.query.priority`
 : **Values:** `BATCH`, `INTERACTIVE`. **Default:** `INTERACTIVE`

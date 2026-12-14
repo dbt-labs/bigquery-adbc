@@ -573,11 +573,9 @@ func (st *statement) SetOptionInt(ctx context.Context, key string, value int64) 
 	case OptionQueryJobTimeout:
 		st.queryConfig.JobTimeout = time.Duration(value) * time.Millisecond
 	case OptionQueryResultBufferSize:
-		st.resultRecordBufferSize = int(value)
-		return nil
+		return setBoundedIntOption(key, value, 0, &st.resultRecordBufferSize)
 	case OptionQueryPrefetchConcurrency:
-		st.prefetchConcurrency = int(value)
-		return nil
+		return setBoundedIntOption(key, value, 1, &st.prefetchConcurrency)
 	case OptionIntDataprocReqPoolingTimeout:
 		st.dataprocPoolingTimeout = int(value)
 		return nil

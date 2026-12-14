@@ -333,3 +333,15 @@ func retry(ctx context.Context, context string, f func() (bool, error)) error {
 	}
 	return retryWithBackoff(ctx, context, 20, backoff, f)
 }
+
+// setBoundedIntOption sets *dst from value, requiring value >= min.
+func setBoundedIntOption(key string, value, min int64, dst *int) error {
+	if value < min {
+		return adbc.Error{
+			Code: adbc.StatusInvalidArgument,
+			Msg:  fmt.Sprintf("[bq] invalid value for %s: %d (must be >= %d)", key, value, min),
+		}
+	}
+	*dst = int(value)
+	return nil
+}

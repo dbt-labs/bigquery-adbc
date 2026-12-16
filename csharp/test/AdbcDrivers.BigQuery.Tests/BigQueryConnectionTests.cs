@@ -16,7 +16,25 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Reflection;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using Apache.Arrow.Adbc;
+using Apache.Arrow.Adbc.Telemetry.Traces.Listeners;
+using Apache.Arrow.Adbc.Tracing;
+using Google.Api.Gax.Grpc;
+using Google.Apis.Auth.OAuth2;
+using Google.Cloud.BigQuery.Storage.V1;
+using Google.Cloud.BigQuery.V2;
+using Grpc.Core;
 using Xunit;
 
 namespace AdbcDrivers.BigQuery.Tests
@@ -551,9 +569,1128 @@ namespace AdbcDrivers.BigQuery.Tests
             Assert.Equal(validLocation, location);
         }
 
+        [Fact]
+        public void Constructor_SetsDriverUserAgent_WhenCustomUserAgentProvided()
+        {
+            // Arrange
+            var properties = CreateBaseProperties();
+            properties["adbc.bigquery.custom_user_agent"] = "MyCustomApp/2.0";
+
+            // Act
+            var connection = new BigQueryConnection(properties);
+
+            // Assert
+            Assert.Equal($"Google-BigQuery-ADBC-CSharp/{BigQueryUtils.GetDriverVersion()} MyCustomApp/2.0", connection.DriverUserAgent);
+        }
+
+        [Fact]
+        public void Constructor_UsesDefaultDriverUserAgent_WhenCustomUserAgentNotProvided()
+        {
+            // Arrange
+            var properties = CreateBaseProperties();
+
+            // Act
+            var connection = new BigQueryConnection(properties);
+
+            // Assert
+            Assert.Equal($"Google-BigQuery-ADBC-CSharp/{BigQueryUtils.GetDriverVersion()}", connection.DriverUserAgent);
+        }
+
+        #endregion
+
+        #region Service Account Impersonation Validation Tests
+
+        [Theory]
+        [InlineData(BigQueryConstants.ServiceAccountAuthenticationType, "low-priv@test-project.iam.gserviceaccount.com")]
+        [InlineData(BigQueryConstants.UserAuthenticationType, "low-priv@test-project.iam.gserviceaccount.com")]
+        [InlineData(BigQueryConstants.MockAuthenticationType, "low-priv@test-project.iam.gserviceaccount.com")]
+        [InlineData(BigQueryConstants.ServiceAccountAuthenticationType, "   ")]
+        [InlineData(BigQueryConstants.UserAuthenticationType, "   ")]
+        public void SetCredential_RejectsServiceAccountImpersonation_ForNonEntraAuthTypes(
+            string authType,
+            string impersonationEmail)
+        {
+            var properties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = authType,
+                [BigQueryParameters.ProjectId] = "test-project",
+                [BigQueryParameters.ServiceAccountImpersonationEmail] = impersonationEmail,
+            };
+
+            if (authType == BigQueryConstants.UserAuthenticationType)
+            {
+                properties[BigQueryParameters.ClientId] = "test-client-id";
+                properties[BigQueryParameters.ClientSecret] = "test-client-secret";
+                properties[BigQueryParameters.RefreshToken] = "test-refresh-token";
+            }
+            else if (authType == BigQueryConstants.ServiceAccountAuthenticationType)
+            {
+                properties[BigQueryParameters.JsonCredential] = "{}";
+            }
+
+            using var connection = new BigQueryConnection(properties);
+
+            ArgumentException ex = Assert.Throws<ArgumentException>(() => connection.SetCredential());
+            Assert.Contains(BigQueryParameters.ServiceAccountImpersonationEmail, ex.Message);
+            Assert.Contains(BigQueryConstants.EntraIdAuthenticationType, ex.Message);
+            Assert.Null(connection.Credential);
+        }
+
+        [Fact]
+        public void SetCredential_AllowsEmptyImpersonationEmail_ForNonEntraAuthTypes()
+        {
+            var properties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.ProjectId] = "test-project",
+                [BigQueryParameters.ServiceAccountImpersonationEmail] = string.Empty,
+            };
+
+            using var connection = new BigQueryConnection(properties);
+            connection.SetCredential();
+
+            Assert.NotNull(connection.Credential);
+        }
+
+        #endregion
+
+        #region Service Account JSON Validation Tests
+
+        [Fact]
+        public void SetCredential_ServiceAccount_RejectsExternalAccountFileSource()
+        {
+            string externalAccountJson = JsonSerializer.Serialize(new
+            {
+                type = "external_account",
+                audience = "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/pr",
+                subject_token_type = "urn:ietf:params:oauth:token-type:jwt",
+                token_url = "https://127.0.0.1:8443/sts",
+                credential_source = new { file = "/etc/hostname" },
+            });
+
+            var properties = CreateBaseProperties();
+            properties[BigQueryParameters.JsonCredential] = externalAccountJson;
+
+            using var connection = new BigQueryConnection(properties);
+
+            ArgumentException ex = Assert.Throws<ArgumentException>(() => connection.SetCredential());
+            Assert.Contains("service_account", ex.Message);
+            Assert.Null(connection.Credential);
+        }
+
+        [Fact]
+        public void SetCredential_ServiceAccount_RejectsExternalAccountUrlSource()
+        {
+            string externalAccountJson = JsonSerializer.Serialize(new
+            {
+                type = "external_account",
+                audience = "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/pr",
+                subject_token_type = "urn:ietf:params:oauth:token-type:jwt",
+                token_url = "https://127.0.0.1:8443/sts",
+                credential_source = new
+                {
+                    url = "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token",
+                    headers = new Dictionary<string, string> { ["Metadata-Flavor"] = "Google" },
+                },
+            });
+
+            var properties = CreateBaseProperties();
+            properties[BigQueryParameters.JsonCredential] = externalAccountJson;
+
+            using var connection = new BigQueryConnection(properties);
+
+            Assert.Throws<ArgumentException>(() => connection.SetCredential());
+            Assert.Null(connection.Credential);
+        }
+
+        [Fact]
+        public void SetCredential_ServiceAccount_RejectsExternalAccountAwsSource()
+        {
+            string externalAccountJson = JsonSerializer.Serialize(new
+            {
+                type = "external_account",
+                audience = "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/pr",
+                subject_token_type = "urn:ietf:params:aws:token-type:aws4_request",
+                token_url = "https://127.0.0.1:8443/sts",
+                credential_source = new
+                {
+                    environment_id = "aws1",
+                    regional_cred_verification_url = "https://sts.{region}.amazonaws.com?Action=GetCallerIdentity&Version=2011-06-15",
+                },
+            });
+
+            var properties = CreateBaseProperties();
+            properties[BigQueryParameters.JsonCredential] = externalAccountJson;
+
+            using var connection = new BigQueryConnection(properties);
+
+            Assert.Throws<ArgumentException>(() => connection.SetCredential());
+            Assert.Null(connection.Credential);
+        }
+
+        [Theory]
+        [InlineData("{\"type\":\"authorized_user\",\"client_id\":\"id\",\"client_secret\":\"secret\",\"refresh_token\":\"rt\"}")]
+        [InlineData("{\"type\":\"impersonated_service_account\",\"service_account_impersonation_url\":\"https://attacker.example/token\",\"source_credentials\":{\"type\":\"authorized_user\"}}")]
+        [InlineData("{\"type\":\"\"}")]
+        [InlineData("{}")]
+        [InlineData("not-json")]
+        [InlineData("")]
+        [InlineData("   ")]
+        public void SetCredential_ServiceAccount_RejectsUnsupportedOrInvalidJson(string credentialJson)
+        {
+            var properties = CreateBaseProperties();
+            properties[BigQueryParameters.JsonCredential] = credentialJson;
+
+            using var connection = new BigQueryConnection(properties);
+
+            Assert.Throws<ArgumentException>(() => connection.SetCredential());
+            Assert.Null(connection.Credential);
+        }
+
+        [Theory]
+        [InlineData("https://attacker.example/token", null)]
+        [InlineData("http://oauth2.googleapis.com/token", null)]
+        [InlineData("https://oauth2.s3nsapis.fr/token", null)]
+        [InlineData("https://oauth2.googleapis.com/token", "s3nsapis.fr")]
+        [InlineData("https://accounts.google.com/o/oauth2/token", "s3nsapis.fr")]
+        [InlineData("https://oauth2.googleapis.com/token?extra=1", null)]
+        [InlineData("https://oauth2.googleapis.com/token#frag", null)]
+        [InlineData("https://user:pass@oauth2.googleapis.com/token", null)]
+        [InlineData("https://oauth2.googleapis.com:8443/token", null)]
+        [InlineData("https://oauth2.googleapis.com/other", null)]
+        [InlineData("   ", null)]
+        public void SetCredential_ServiceAccount_RejectsDisallowedTokenUri(string tokenUri, string? universeDomain)
+        {
+            var properties = CreateBaseProperties();
+            properties[BigQueryParameters.JsonCredential] = CreateTestServiceAccountJson(
+                universeDomain: universeDomain,
+                tokenUri: tokenUri);
+
+            if (universeDomain != null)
+            {
+                properties[BigQueryParameters.UniverseDomain] = universeDomain;
+            }
+
+            using var connection = new BigQueryConnection(properties);
+
+            Assert.Throws<ArgumentException>(() => connection.SetCredential());
+            Assert.Null(connection.Credential);
+        }
+
+        [Fact]
+        public void SetCredential_ServiceAccount_RejectsHttpTokenUriEvenWhenUnknownUniverseAllowed()
+        {
+            var properties = CreateBaseProperties();
+            properties[BigQueryParameters.UniverseDomain] = "example.goog";
+            properties[BigQueryParameters.AllowUnknownUniverseDomain] = "true";
+            properties[BigQueryParameters.JsonCredential] = CreateTestServiceAccountJson(
+                universeDomain: "example.goog",
+                tokenUri: "http://oauth2.example.goog/token");
+
+            using var connection = new BigQueryConnection(properties);
+
+            Assert.Throws<ArgumentException>(() => connection.SetCredential());
+            Assert.Null(connection.Credential);
+        }
+
+        [Theory]
+        [InlineData(null, null, false)]
+        [InlineData("https://oauth2.googleapis.com/token", null, false)]
+        [InlineData("https://accounts.google.com/o/oauth2/token", null, false)]
+        [InlineData("https://oauth2.s3nsapis.fr/token", "s3nsapis.fr", false)]
+        [InlineData("https://auth.example.goog/custom/token", "example.goog", true)]
+        public void SetCredential_ServiceAccount_AcceptsValidServiceAccountJson(
+            string? tokenUri,
+            string? universeDomain,
+            bool allowUnknownUniverseDomain)
+        {
+            var properties = CreateBaseProperties();
+            properties[BigQueryParameters.JsonCredential] = CreateTestServiceAccountJson(
+                universeDomain: universeDomain,
+                tokenUri: tokenUri,
+                includeTokenUri: tokenUri != null);
+
+            if (universeDomain != null)
+            {
+                properties[BigQueryParameters.UniverseDomain] = universeDomain;
+            }
+
+            if (allowUnknownUniverseDomain)
+            {
+                properties[BigQueryParameters.AllowUnknownUniverseDomain] = "true";
+            }
+
+            using var connection = new BigQueryConnection(properties);
+            connection.SetCredential();
+
+            Assert.NotNull(connection.Credential);
+            ServiceAccountCredential saCredential = Assert.IsType<ServiceAccountCredential>(connection.Credential!.UnderlyingCredential);
+            if (tokenUri != null)
+            {
+                Assert.Equal(tokenUri, saCredential.TokenServerUrl);
+            }
+        }
+
+        #endregion
+
+        #region Disposal & Resource Lifecycle Tests
+
+        [Fact]
+        public void Dispose_DisposesBaseActivitySourceAndIsIdempotent()
+        {
+            var connection = new BigQueryConnection(CreateBaseProperties());
+            ActivitySource source = ((IActivityTracer)connection).Trace.ActivitySource;
+
+            using var listener = new ActivityListener
+            {
+                ShouldListenTo = s => ReferenceEquals(s, source),
+                Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+            };
+            ActivitySource.AddActivityListener(listener);
+
+            Assert.True(source.HasListeners());
+
+            connection.Dispose();
+            Assert.False(source.HasListeners());
+
+            // Second Dispose call must be a safe no-op.
+            connection.Dispose();
+            Assert.False(source.HasListeners());
+        }
+
+        [Theory]
+        [InlineData(BigQueryParameters.MaximumRetryAttempts, "abc")]
+        [InlineData(BigQueryParameters.ProxyPort, "not-a-port")]
+        [InlineData(BigQueryParameters.UniverseDomain, "untrusted.example.com")]
+        public void Constructor_WhenValidationFails_DisposesBaseActivitySourceAndSkipsFileListener(string paramKey, string invalidValue)
+        {
+            string traceDir = Path.Combine(Path.GetTempPath(), "adbc-bq-dispose-test-" + Guid.NewGuid().ToString("N"));
+            var properties = CreateBaseProperties();
+            if (paramKey == BigQueryParameters.ProxyPort)
+            {
+                properties[BigQueryParameters.ProxyHost] = "proxy.example.com";
+            }
+            properties[paramKey] = invalidValue;
+            properties[ListenersOptions.Exporter] = ListenersOptions.Exporters.AdbcFile;
+            properties[ListenersOptions.AdbcFile.Location] = traceDir;
+
+            int testThreadId = Environment.CurrentManagedThreadId;
+            bool capturing = false;
+            var capturedSources = new List<ActivitySource>();
+
+            using var listener = new ActivityListener
+            {
+                ShouldListenTo = s =>
+                {
+                    if (capturing &&
+                        Environment.CurrentManagedThreadId == testThreadId &&
+                        s.Name == BigQueryUtils.BigQueryAssemblyName)
+                    {
+                        capturedSources.Add(s);
+                        return true;
+                    }
+                    return false;
+                },
+                Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+            };
+            ActivitySource.AddActivityListener(listener);
+
+            try
+            {
+                capturing = true;
+                Assert.Throws<ArgumentException>(() => new BigQueryConnection(properties));
+            }
+            finally
+            {
+                capturing = false;
+            }
+
+            ActivitySource source = Assert.Single(capturedSources);
+            Assert.False(source.HasListeners());
+            Assert.False(Directory.Exists(traceDir));
+        }
+
+        [Fact]
+        public void DatabaseConnect_WhenOpenFails_DisposesConnectionAndActivitySource()
+        {
+            var properties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = "invalid-auth-type",
+                [BigQueryParameters.ProjectId] = "test-project",
+            };
+
+            using var driver = new BigQueryDriver();
+            using AdbcDatabase database = driver.Open(properties);
+
+            int testThreadId = Environment.CurrentManagedThreadId;
+            bool capturing = false;
+            var capturedSources = new List<ActivitySource>();
+
+            using var listener = new ActivityListener
+            {
+                ShouldListenTo = s =>
+                {
+                    if (capturing &&
+                        Environment.CurrentManagedThreadId == testThreadId &&
+                        s.Name == BigQueryUtils.BigQueryAssemblyName)
+                    {
+                        capturedSources.Add(s);
+                        return true;
+                    }
+                    return false;
+                },
+                Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+            };
+            ActivitySource.AddActivityListener(listener);
+
+            try
+            {
+                capturing = true;
+                Assert.Throws<ArgumentException>(() => database.Connect(null));
+            }
+            finally
+            {
+                capturing = false;
+            }
+
+            ActivitySource source = Assert.Single(capturedSources);
+            Assert.False(source.HasListeners());
+        }
+
+        #endregion
+
+        #region Replaced Client Disposal Tests
+
+        [Fact]
+        public void Open_WhenReplacingClient_DisposesPreviousClient()
+        {
+            var properties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.ProjectId] = "project-1",
+                [BigQueryParameters.AccessToken] = "token-1",
+            };
+
+            using var connection = new BigQueryConnection(properties);
+            BigQueryClient firstClient = connection.Open();
+            BigQueryClient secondClient = connection.Open("project-2");
+
+            Assert.NotSame(firstClient, secondClient);
+            Assert.Same(secondClient, connection.Client);
+            Assert.Equal("project-2", secondClient.ProjectId);
+
+            // Disposing BigQueryClient disposes its underlying BigqueryService / HttpClient.
+            Assert.Throws<ObjectDisposedException>(() =>
+                firstClient.Service.HttpClient.SendAsync(new HttpRequestMessage(HttpMethod.Get, "http://127.0.0.1/")).GetAwaiter().GetResult());
+        }
+
+        [Fact]
+        public void SetOption_AccessToken_DisposesPreviousClient()
+        {
+            var properties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.ProjectId] = "project-1",
+                [BigQueryParameters.AccessToken] = "token-1",
+            };
+
+            using var connection = new BigQueryConnection(properties);
+            BigQueryClient originalClient = connection.Open();
+
+            connection.SetOption(BigQueryParameters.AccessToken, "token-2");
+
+            Assert.NotNull(connection.Client);
+            Assert.NotSame(originalClient, connection.Client);
+            Assert.Throws<ObjectDisposedException>(() =>
+                originalClient.Service.HttpClient.SendAsync(new HttpRequestMessage(HttpMethod.Get, "http://127.0.0.1/")).GetAwaiter().GetResult());
+        }
+
+        [Fact]
+        public void Open_WhenRebuildFails_LeavesExistingClientUndisposed()
+        {
+            var properties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.ProjectId] = "project-1",
+                [BigQueryParameters.AccessToken] = "token-1",
+            };
+
+            using var connection = new BigQueryConnection(properties);
+            BigQueryClient originalClient = connection.Open();
+
+            // Simulate a failure in SetCredential() on a subsequent Open().
+            GetPropertiesDictionary(connection)[BigQueryParameters.AuthenticationType] = "invalid-auth";
+
+            Assert.Throws<ArgumentException>(() => connection.Open());
+            Assert.Same(originalClient, connection.Client);
+            // Existing client must still be usable (not disposed).
+            originalClient.Service.HttpClient.Timeout = TimeSpan.FromSeconds(123);
+            Assert.Equal(TimeSpan.FromSeconds(123), originalClient.Service.HttpClient.Timeout);
+        }
+
+        #endregion
+
+        #region Database Connect & SetOption Tests
+
+        [Fact]
+        public void Database_DefensivelyCopiesPropertiesOnOpen()
+        {
+            var dbProperties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.ProjectId] = "db-project",
+                [BigQueryParameters.AccessToken] = "db-token",
+            };
+
+            using var driver = new BigQueryDriver();
+            using AdbcDatabase database = driver.Open(dbProperties);
+
+            // Mutate caller's dictionary after Open
+            dbProperties[BigQueryParameters.ProjectId] = "mutated-project";
+            dbProperties[BigQueryParameters.AccessToken] = "mutated-token";
+
+            using var connection = (BigQueryConnection)database.Connect(null);
+            Dictionary<string, string> connProps = GetPropertiesDictionary(connection);
+
+            Assert.Equal("db-project", connection.ProjectId);
+            Assert.Equal("db-token", connProps[BigQueryParameters.AccessToken]);
+        }
+
+        [Fact]
+        public void DatabaseConnect_MergesPerConnectionPropertiesOverDatabaseProperties()
+        {
+            var dbProperties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.ProjectId] = "db-project",
+                [BigQueryParameters.BillingProjectId] = "db-billing",
+                [BigQueryParameters.AccessToken] = "db-token",
+            };
+
+            using var driver = new BigQueryDriver();
+            using AdbcDatabase database = driver.Open(dbProperties);
+
+            var connectionOverrides = new Dictionary<string, string>
+            {
+                [BigQueryParameters.ProjectId] = "tenant-project",
+                [BigQueryParameters.BillingProjectId] = "tenant-billing",
+                [BigQueryParameters.AccessToken] = "tenant-token",
+                [BigQueryParameters.Scopes] = "https://www.googleapis.com/auth/bigquery.readonly",
+            };
+
+            using (var tenantConn = (BigQueryConnection)database.Connect(connectionOverrides))
+            {
+                Dictionary<string, string> tenantProps = GetPropertiesDictionary(tenantConn);
+                Assert.Equal("tenant-billing", tenantConn.ProjectId);
+                Assert.Equal("tenant-project", tenantProps[BigQueryParameters.ProjectId]);
+                Assert.Equal("tenant-billing", tenantProps[BigQueryParameters.BillingProjectId]);
+                Assert.Equal("tenant-token", tenantProps[BigQueryParameters.AccessToken]);
+                Assert.Equal("https://www.googleapis.com/auth/bigquery.readonly", tenantProps[BigQueryParameters.Scopes]);
+            }
+
+            // Subsequent connection without overrides still sees original database defaults.
+            using (var defaultConn = (BigQueryConnection)database.Connect(null))
+            {
+                Dictionary<string, string> defaultProps = GetPropertiesDictionary(defaultConn);
+                Assert.Equal("db-billing", defaultConn.ProjectId);
+                Assert.Equal("db-project", defaultProps[BigQueryParameters.ProjectId]);
+                Assert.Equal("db-token", defaultProps[BigQueryParameters.AccessToken]);
+                Assert.False(defaultProps.ContainsKey(BigQueryParameters.Scopes));
+            }
+        }
+
+        [Fact]
+        public void DatabaseConnect_PropagatesPerConnectionImpersonationOverrideToSetCredential()
+        {
+            var dbProperties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.ProjectId] = "db-project",
+            };
+
+            using var driver = new BigQueryDriver();
+            using AdbcDatabase database = driver.Open(dbProperties);
+
+            ArgumentException ex = Assert.Throws<ArgumentException>(() => database.Connect(new Dictionary<string, string>
+            {
+                [BigQueryParameters.ServiceAccountImpersonationEmail] = "tenant@tenant-project.iam.gserviceaccount.com",
+            }));
+            Assert.Contains(BigQueryParameters.ServiceAccountImpersonationEmail, ex.Message);
+        }
+
+        [Fact]
+        public void DatabaseConnect_AutocommitTrueOption_Succeeds()
+        {
+            var dbProperties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.ProjectId] = "db-project",
+            };
+
+            using var driver = new BigQueryDriver();
+            using AdbcDatabase database = driver.Open(dbProperties);
+            using AdbcConnection connection = database.Connect(new Dictionary<string, string>
+            {
+                [AdbcOptions.Connection.Autocommit] = AdbcOptions.Enabled,
+            });
+
+            Assert.True(connection.AutoCommit);
+        }
+
+        [Fact]
+        public void DatabaseConnect_InvalidAutocommitOption_ThrowsInvalidArgument()
+        {
+            var dbProperties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.ProjectId] = "db-project",
+            };
+
+            using var driver = new BigQueryDriver();
+            using AdbcDatabase database = driver.Open(dbProperties);
+
+            AdbcException ex = Assert.Throws<AdbcException>(() => database.Connect(new Dictionary<string, string>
+            {
+                [AdbcOptions.Connection.Autocommit] = "not-a-bool",
+            }));
+            Assert.Equal(AdbcStatusCode.InvalidArgument, ex.Status);
+        }
+
+        [Theory]
+        [InlineData(BigQueryParameters.ServiceAccountImpersonationEmail, "tenant@proj.iam.gserviceaccount.com")]
+        [InlineData(BigQueryParameters.TestRestEndpoint, "127.0.0.1:8080")]
+        [InlineData(BigQueryParameters.TestStorageEndpoint, "127.0.0.1:8081")]
+        [InlineData(BigQueryParameters.UniverseDomain, "s3nsapis.fr")]
+        [InlineData(BigQueryParameters.AllowUnknownUniverseDomain, "true")]
+        [InlineData(BigQueryParameters.AuthenticationType, "service")]
+        [InlineData(BigQueryParameters.JsonCredential, "{}")]
+        [InlineData(BigQueryParameters.Scopes, "https://www.googleapis.com/auth/bigquery.readonly")]
+        [InlineData(BigQueryParameters.ProjectId, "other-project")]
+        [InlineData(BigQueryParameters.BillingProjectId, "other-billing")]
+        [InlineData(BigQueryParameters.ProxyHost, "proxy.example.com")]
+        [InlineData(BigQueryParameters.ClientTimeout, "120")]
+        [InlineData(BigQueryParameters.LargeDecimalsAsString, "false")]
+        public void SetOption_ImmutableConnectionOption_ThrowsInvalidStateAndDoesNotMutateProperties(string key, string value)
+        {
+            var dbProperties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.ProjectId] = "initial-project",
+            };
+
+            using var driver = new BigQueryDriver();
+            using AdbcDatabase database = driver.Open(dbProperties);
+            using var connection = (BigQueryConnection)database.Connect(null);
+
+            Dictionary<string, string> propsBefore = new Dictionary<string, string>(GetPropertiesDictionary(connection));
+
+            AdbcException ex = Assert.Throws<AdbcException>(() => connection.SetOption(key, value));
+            Assert.Equal(AdbcStatusCode.InvalidState, ex.Status);
+
+            Dictionary<string, string> propsAfter = GetPropertiesDictionary(connection);
+            Assert.Equal(propsBefore, propsAfter);
+        }
+
+        [Fact]
+        public void SetOption_UnknownOption_ThrowsNotImplementedAndDoesNotMutateProperties()
+        {
+            using var connection = new BigQueryConnection(CreateBaseProperties());
+            Dictionary<string, string> propsBefore = new Dictionary<string, string>(GetPropertiesDictionary(connection));
+
+            AdbcException ex = Assert.Throws<AdbcException>(() => connection.SetOption("adbc.bigquery.unknown_option", "value"));
+            Assert.Equal(AdbcStatusCode.NotImplemented, ex.Status);
+
+            Assert.Equal(propsBefore, GetPropertiesDictionary(connection));
+        }
+
+        [Fact]
+        public void SetOption_NullKey_ThrowsArgumentNullException()
+        {
+            using var connection = new BigQueryConnection(CreateBaseProperties());
+            Assert.Throws<ArgumentNullException>(() => connection.SetOption(null!, "value"));
+        }
+
+        [Theory]
+        [InlineData(BigQueryConstants.ServiceAccountAuthenticationType)]
+        [InlineData(BigQueryConstants.UserAuthenticationType)]
+        public void SetOption_AccessToken_OnNonAccessTokenAuth_ThrowsInvalidStateAndDoesNotMutateProperties(string authType)
+        {
+            var props = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = authType,
+                [BigQueryParameters.ProjectId] = "test-project",
+            };
+
+            using var connection = new BigQueryConnection(props);
+
+            AdbcException ex = Assert.Throws<AdbcException>(() => connection.SetOption(BigQueryParameters.AccessToken, "new-token"));
+            Assert.Equal(AdbcStatusCode.InvalidState, ex.Status);
+            Assert.False(GetPropertiesDictionary(connection).ContainsKey(BigQueryParameters.AccessToken));
+        }
+
+        [Fact]
+        public void SetOption_AccessToken_OnMockAuth_RebuildsClient()
+        {
+            var dbProperties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.ProjectId] = "test-project",
+                [BigQueryParameters.AccessToken] = "token-1",
+            };
+
+            using var driver = new BigQueryDriver();
+            using AdbcDatabase database = driver.Open(dbProperties);
+            using var connection = (BigQueryConnection)database.Connect(null);
+            var originalClient = connection.Client;
+
+            connection.SetOption(BigQueryParameters.AccessToken, "token-2");
+
+            Assert.NotNull(connection.Client);
+            Assert.NotSame(originalClient, connection.Client);
+            Assert.Equal("token-2", GetPropertiesDictionary(connection)[BigQueryParameters.AccessToken]);
+        }
+
+        [Fact]
+        public void SetOption_AccessToken_RollsBackPropertyWhenUpdateFails()
+        {
+            // Missing audience_uri causes SetCredential() to throw during UpdateClientToken().
+            var props = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.EntraIdAuthenticationType,
+                [BigQueryParameters.ProjectId] = "test-project",
+                [BigQueryParameters.AccessToken] = "original-token",
+            };
+
+            using var connection = new BigQueryConnection(props);
+
+            Assert.Throws<ArgumentException>(() => connection.SetOption(BigQueryParameters.AccessToken, "failed-token"));
+            Assert.Equal("original-token", GetPropertiesDictionary(connection)[BigQueryParameters.AccessToken]);
+        }
+
+        [Fact]
+        public void SetOption_TraceParent_UpdatesTraceParent()
+        {
+            using var connection = new BigQueryConnection(CreateBaseProperties());
+            const string traceParent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+            connection.SetOption(AdbcOptions.Telemetry.TraceParent, traceParent);
+            Assert.Equal(traceParent, ((IActivityTracer)connection).TraceParent);
+
+            connection.SetOption(AdbcOptions.Telemetry.TraceParent, "");
+            Assert.Null(((IActivityTracer)connection).TraceParent);
+        }
+
+        [Fact]
+        public void SetOption_Autocommit_InvalidValue_ThrowsInvalidArgument()
+        {
+            using var connection = new BigQueryConnection(CreateBaseProperties());
+
+            AdbcException ex = Assert.Throws<AdbcException>(() => connection.SetOption(AdbcOptions.Connection.Autocommit, "invalid"));
+            Assert.Equal(AdbcStatusCode.InvalidArgument, ex.Status);
+        }
+
+        #endregion
+
+        #region Billing Project Quota Propagation Tests
+
+        [Fact]
+        public void SetCredential_AppliesBillingProjectToCredential_AndBuildsAllClients()
+        {
+            var properties = CreateBaseProperties();
+            properties[BigQueryParameters.JsonCredential] = CreateTestServiceAccountJson(quotaProjectId: "base-cred-project");
+            properties[BigQueryParameters.BillingProjectId] = "tenant-billing-project";
+
+            using var connection = new BigQueryConnection(properties);
+            connection.Open();
+
+            Assert.NotNull(connection.Credential);
+            Assert.Equal("tenant-billing-project", ((ServiceAccountCredential)connection.Credential!.UnderlyingCredential).QuotaProject);
+            Assert.Equal("tenant-billing-project", connection.Client!.ProjectId);
+
+            // Both Storage Read and Storage Write clients must build cleanly with the credential
+            // carrying BillingProjectId without GAX rejecting duplicate QuotaProject settings.
+            var readClientMgr = new TokenProtectedReadClientManger(
+                connection.Credential,
+                quotaProject: connection.BillingProjectId);
+            Assert.NotNull(readClientMgr.ReadClient);
+
+            using var statement = (BigQueryStatement)connection.CreateStatement();
+            Assert.NotNull(statement.CreateBigQueryWriteClient());
+        }
+
+        [Fact]
+        public async Task SetCredential_AccessTokenCredential_EmitsBillingProjectHeaderForGrpcAndRest()
+        {
+            var properties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.ProjectId] = "shared-data-project",
+                [BigQueryParameters.BillingProjectId] = "tenant-billing-project",
+            };
+
+            using var connection = new BigQueryConnection(properties);
+            connection.Open();
+
+            Assert.NotNull(connection.Credential);
+            ITokenAccessWithHeaders tokenAccess = Assert.IsAssignableFrom<ITokenAccessWithHeaders>(connection.Credential!.UnderlyingCredential);
+            AccessTokenWithHeaders tokenWithHeaders = await tokenAccess.GetAccessTokenWithHeadersForRequestAsync();
+
+            Assert.True(tokenWithHeaders.Headers.TryGetValue("x-goog-user-project", out IReadOnlyList<string>? values));
+            Assert.NotNull(values);
+            Assert.Equal("tenant-billing-project", Assert.Single(values));
+
+            var readClientMgr = new TokenProtectedReadClientManger(
+                connection.Credential,
+                quotaProject: connection.BillingProjectId);
+            Assert.NotNull(readClientMgr.ReadClient);
+
+            using var statement = (BigQueryStatement)connection.CreateStatement();
+            Assert.NotNull(statement.CreateBigQueryWriteClient());
+        }
+
+        [Fact]
+        public void SetCredential_PreservesEmbeddedQuotaProject_WhenBillingProjectIdNotConfigured()
+        {
+            var properties = CreateBaseProperties();
+            properties[BigQueryParameters.JsonCredential] = CreateTestServiceAccountJson(quotaProjectId: "base-cred-project");
+
+            using var connection = new BigQueryConnection(properties);
+            connection.SetCredential();
+
+            Assert.NotNull(connection.Credential);
+            Assert.Equal("base-cred-project", ((ServiceAccountCredential)connection.Credential!.UnderlyingCredential).QuotaProject);
+        }
+
+        [Fact]
+        public async Task StorageReadClient_AuthenticatedRequest_SendsBillingProjectMetadata_InitialAndAfterUpdateCredential()
+        {
+            var properties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.AccessToken] = "initial-read-token",
+                [BigQueryParameters.ProjectId] = "shared-data-project",
+                [BigQueryParameters.BillingProjectId] = "tenant-billing-project",
+            };
+
+            using var connection = new BigQueryConnection(properties);
+            connection.Open();
+
+            using var handler = new CapturingGrpcHttpHandler();
+            GrpcAdapter adapter = GrpcNetClientAdapter.Default.WithAdditionalOptions(options =>
+            {
+                options.HttpHandler = handler;
+                options.DisposeHttpClient = false;
+            });
+
+            var readClientMgr = new TokenProtectedReadClientManger(
+                connection.Credential!,
+                quotaProject: connection.BillingProjectId,
+                grpcAdapterOverride: adapter);
+
+            var request = new CreateReadSessionRequest
+            {
+                Parent = "projects/tenant-billing-project",
+                ReadSession = new ReadSession
+                {
+                    Table = "projects/shared-data-project/datasets/ds/tables/tbl",
+                    DataFormat = DataFormat.Arrow,
+                },
+            };
+
+            RpcException initialEx = await Assert.ThrowsAsync<RpcException>(() =>
+                readClientMgr.ReadClient.CreateReadSessionAsync(request));
+            Assert.Equal(StatusCode.InvalidArgument, initialEx.StatusCode);
+
+            // Simulate a token refresh where the new credential has no quota project attached.
+            readClientMgr.UpdateCredential(GoogleCredential.FromAccessToken("refreshed-read-token"));
+
+            RpcException refreshedEx = await Assert.ThrowsAsync<RpcException>(() =>
+                readClientMgr.ReadClient.CreateReadSessionAsync(request));
+            Assert.Equal(StatusCode.InvalidArgument, refreshedEx.StatusCode);
+
+            // Simulate a token refresh where the new credential carries a different embedded quota project.
+            readClientMgr.UpdateCredential(
+                GoogleCredential.FromAccessToken("overridden-read-token").CreateWithQuotaProject("other-quota-project"));
+
+            RpcException overriddenEx = await Assert.ThrowsAsync<RpcException>(() =>
+                readClientMgr.ReadClient.CreateReadSessionAsync(request));
+            Assert.Equal(StatusCode.InvalidArgument, overriddenEx.StatusCode);
+
+            Assert.Equal(3, handler.CapturedRequests.Count);
+
+            Assert.Equal("Bearer initial-read-token", handler.CapturedRequests[0].Authorization);
+            Assert.Equal("tenant-billing-project", handler.CapturedRequests[0].QuotaProject);
+
+            Assert.Equal("Bearer refreshed-read-token", handler.CapturedRequests[1].Authorization);
+            Assert.Equal("tenant-billing-project", handler.CapturedRequests[1].QuotaProject);
+
+            Assert.Equal("Bearer overridden-read-token", handler.CapturedRequests[2].Authorization);
+            Assert.Equal("tenant-billing-project", handler.CapturedRequests[2].QuotaProject);
+        }
+
+        [Fact]
+        public async Task StorageWriteClient_AuthenticatedRequest_SendsBillingProjectMetadata()
+        {
+            var properties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.AccessToken] = "write-access-token",
+                [BigQueryParameters.ProjectId] = "shared-data-project",
+                [BigQueryParameters.BillingProjectId] = "tenant-billing-project",
+            };
+
+            using var connection = new BigQueryConnection(properties);
+            connection.Open();
+
+            using var handler = new CapturingGrpcHttpHandler();
+            GrpcAdapter adapter = GrpcNetClientAdapter.Default.WithAdditionalOptions(options =>
+            {
+                options.HttpHandler = handler;
+                options.DisposeHttpClient = false;
+            });
+
+            using var statement = (BigQueryStatement)connection.CreateStatement();
+            BigQueryWriteClient writeClient = statement.CreateBigQueryWriteClient(adapter);
+
+            var request = new CreateWriteStreamRequest
+            {
+                Parent = "projects/shared-data-project/datasets/ds/tables/tbl",
+                WriteStream = new WriteStream { Type = WriteStream.Types.Type.Committed },
+            };
+
+            RpcException ex = await Assert.ThrowsAsync<RpcException>(() =>
+                writeClient.CreateWriteStreamAsync(request));
+            Assert.Equal(StatusCode.InvalidArgument, ex.StatusCode);
+
+            CapturedGrpcRequest captured = Assert.Single(handler.CapturedRequests);
+            Assert.Equal("Bearer write-access-token", captured.Authorization);
+            Assert.Equal("tenant-billing-project", captured.QuotaProject);
+        }
+
+        [Fact]
+        public async Task StorageClients_AuthenticatedRequests_OmitBillingProjectMetadata_WhenBillingProjectIdNotConfigured()
+        {
+            var properties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.AccessToken] = "no-billing-token",
+                [BigQueryParameters.ProjectId] = "shared-data-project",
+            };
+
+            using var connection = new BigQueryConnection(properties);
+            connection.Open();
+
+            using var handler = new CapturingGrpcHttpHandler();
+            GrpcAdapter adapter = GrpcNetClientAdapter.Default.WithAdditionalOptions(options =>
+            {
+                options.HttpHandler = handler;
+                options.DisposeHttpClient = false;
+            });
+
+            var readClientMgr = new TokenProtectedReadClientManger(
+                connection.Credential!,
+                quotaProject: connection.BillingProjectId,
+                grpcAdapterOverride: adapter);
+
+            var readRequest = new CreateReadSessionRequest
+            {
+                Parent = "projects/shared-data-project",
+                ReadSession = new ReadSession
+                {
+                    Table = "projects/shared-data-project/datasets/ds/tables/tbl",
+                    DataFormat = DataFormat.Arrow,
+                },
+            };
+
+            await Assert.ThrowsAsync<RpcException>(() =>
+                readClientMgr.ReadClient.CreateReadSessionAsync(readRequest));
+
+            readClientMgr.UpdateCredential(GoogleCredential.FromAccessToken("refreshed-no-billing-token"));
+            await Assert.ThrowsAsync<RpcException>(() =>
+                readClientMgr.ReadClient.CreateReadSessionAsync(readRequest));
+
+            using var statement = (BigQueryStatement)connection.CreateStatement();
+            BigQueryWriteClient writeClient = statement.CreateBigQueryWriteClient(adapter);
+            await Assert.ThrowsAsync<RpcException>(() =>
+                writeClient.CreateWriteStreamAsync(new CreateWriteStreamRequest
+                {
+                    Parent = "projects/shared-data-project/datasets/ds/tables/tbl",
+                    WriteStream = new WriteStream { Type = WriteStream.Types.Type.Committed },
+                }));
+
+            Assert.Equal(3, handler.CapturedRequests.Count);
+            Assert.Equal("Bearer no-billing-token", handler.CapturedRequests[0].Authorization);
+            Assert.Null(handler.CapturedRequests[0].QuotaProject);
+            Assert.Equal("Bearer refreshed-no-billing-token", handler.CapturedRequests[1].Authorization);
+            Assert.Null(handler.CapturedRequests[1].QuotaProject);
+            Assert.Equal("Bearer no-billing-token", handler.CapturedRequests[2].Authorization);
+            Assert.Null(handler.CapturedRequests[2].QuotaProject);
+        }
+
         #endregion
 
         #region Helper Methods
+
+        private static readonly Lazy<string> s_testRsaPrivateKeyPem = new Lazy<string>(GenerateEphemeralPkcs8Pem);
+
+        private static string CreateTestServiceAccountJson(
+            string? universeDomain = null,
+            string? tokenUri = null,
+            bool includeTokenUri = true,
+            string? quotaProjectId = null)
+        {
+            string effectiveUniverse = universeDomain ?? BigQueryConstants.DefaultUniverseDomain;
+            var payload = new Dictionary<string, string>
+            {
+                ["type"] = "service_account",
+                ["project_id"] = "test-project",
+                ["private_key_id"] = "test-key-id",
+                ["private_key"] = s_testRsaPrivateKeyPem.Value,
+                ["client_email"] = "test-sa@test-project.iam.gserviceaccount.com",
+                ["client_id"] = "123456789012345678901",
+            };
+
+            if (includeTokenUri)
+            {
+                payload["token_uri"] = tokenUri ?? $"https://oauth2.{effectiveUniverse}/token";
+            }
+
+            if (universeDomain != null)
+            {
+                payload["universe_domain"] = universeDomain;
+            }
+
+            if (quotaProjectId != null)
+            {
+                payload["quota_project_id"] = quotaProjectId;
+            }
+
+            return JsonSerializer.Serialize(payload);
+        }
+
+        private sealed class CapturedGrpcRequest
+        {
+            public string? Authorization { get; set; }
+            public string? QuotaProject { get; set; }
+        }
+
+        private sealed class CapturingGrpcHttpHandler : HttpMessageHandler
+        {
+            public List<CapturedGrpcRequest> CapturedRequests { get; } = new List<CapturedGrpcRequest>();
+
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                string? authorization = request.Headers.TryGetValues("authorization", out IEnumerable<string>? authValues) && authValues != null
+                    ? authValues.SingleOrDefault()
+                    : null;
+                string? quotaProject = request.Headers.TryGetValues("x-goog-user-project", out IEnumerable<string>? quotaValues) && quotaValues != null
+                    ? quotaValues.SingleOrDefault()
+                    : null;
+
+                CapturedRequests.Add(new CapturedGrpcRequest
+                {
+                    Authorization = authorization,
+                    QuotaProject = quotaProject,
+                });
+
+                var response = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Version = new Version(2, 0),
+                    Content = new ByteArrayContent(Array.Empty<byte>()),
+                };
+                response.Content.Headers.ContentType = new MediaTypeHeaderValue("application/grpc");
+                response.Headers.Add("grpc-status", "3");
+                response.Headers.Add("grpc-message", "Captured by test handler");
+                return Task.FromResult(response);
+            }
+        }
+
+        private static string GenerateEphemeralPkcs8Pem()
+        {
+            using RSA rsa = RSA.Create();
+            rsa.KeySize = 2048;
+            RSAParameters p = rsa.ExportParameters(true);
+
+            byte[] pkcs1 = EncodeDerSequence(
+                EncodeDerInteger(new byte[] { 0 }),
+                EncodeDerInteger(p.Modulus!),
+                EncodeDerInteger(p.Exponent!),
+                EncodeDerInteger(p.D!),
+                EncodeDerInteger(p.P!),
+                EncodeDerInteger(p.Q!),
+                EncodeDerInteger(p.DP!),
+                EncodeDerInteger(p.DQ!),
+                EncodeDerInteger(p.InverseQ!));
+
+            // AlgorithmIdentifier: SEQUENCE { OID 1.2.840.113549.1.1.1 (rsaEncryption), NULL }
+            byte[] rsaAlgorithmIdentifier = new byte[]
+            {
+                0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86,
+                0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
+            };
+
+            byte[] pkcs8 = EncodeDerSequence(
+                EncodeDerInteger(new byte[] { 0 }),
+                rsaAlgorithmIdentifier,
+                EncodeDerOctetString(pkcs1));
+
+            string base64 = Convert.ToBase64String(pkcs8, Base64FormattingOptions.InsertLineBreaks);
+            return "-----BEGIN " + "PRIVATE KEY-----\n" + base64.Replace("\r\n", "\n") + "\n-----END " + "PRIVATE KEY-----\n";
+        }
+
+        private static byte[] EncodeDerSequence(params byte[][] elements)
+        {
+            using var content = new MemoryStream();
+            foreach (byte[] element in elements)
+            {
+                content.Write(element, 0, element.Length);
+            }
+            return EncodeDerTag(0x30, content.ToArray());
+        }
+
+        private static byte[] EncodeDerOctetString(byte[] data) => EncodeDerTag(0x04, data);
+
+        private static byte[] EncodeDerInteger(byte[] unsignedBigEndian)
+        {
+            int offset = 0;
+            while (offset < unsignedBigEndian.Length - 1 && unsignedBigEndian[offset] == 0)
+            {
+                offset++;
+            }
+
+            int trimmedLength = unsignedBigEndian.Length - offset;
+            bool needsLeadingZero = (unsignedBigEndian[offset] & 0x80) != 0;
+            byte[] value = new byte[trimmedLength + (needsLeadingZero ? 1 : 0)];
+            Buffer.BlockCopy(unsignedBigEndian, offset, value, needsLeadingZero ? 1 : 0, trimmedLength);
+            return EncodeDerTag(0x02, value);
+        }
+
+        private static byte[] EncodeDerTag(byte tag, byte[] content)
+        {
+            using var ms = new MemoryStream();
+            ms.WriteByte(tag);
+            if (content.Length < 0x80)
+            {
+                ms.WriteByte((byte)content.Length);
+            }
+            else
+            {
+                int len = content.Length;
+                var lenBytes = new Stack<byte>();
+                while (len > 0)
+                {
+                    lenBytes.Push((byte)(len & 0xff));
+                    len >>= 8;
+                }
+                ms.WriteByte((byte)(0x80 | lenBytes.Count));
+                while (lenBytes.Count > 0)
+                {
+                    ms.WriteByte(lenBytes.Pop());
+                }
+            }
+            ms.Write(content, 0, content.Length);
+            return ms.ToArray();
+        }
 
         private Dictionary<string, string> CreateBaseProperties()
         {

@@ -24,14 +24,17 @@ package bigquery
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"strconv"
+	"sync"
 	"time"
 
 	"cloud.google.com/go/bigquery"
 	"github.com/adbc-drivers/driverbase-go/driverbase"
+	"github.com/adbc-drivers/driverbase-go/driverbase/arrowext"
 	"github.com/apache/arrow-adbc/go/adbc"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -63,63 +66,13 @@ type statement struct {
 	bulkIngestMethod      string
 	bulkIngestCompression string
 
-	// Wrap failed-query errors with a link to the BigQuery web console job.
-	// Currently option-storage only; see FINDINGS for the TODO.
-	linkFailedJob bool
+	cancelMu  sync.Mutex
+	execution *statementExecution
+	// Query and bulk-ingest paths wait for each job before submitting the next.
+	activeJob *jobCancellation
 
-	// Route through a secondary bigquery.Client whose Storage Read API is
-	// NOT enabled. Required for queries that reference pseudo-columns like
-	// _PARTITIONDATE or _PARTITIONTIME, which return null over Storage.
-	useStorageApiDisabledClient bool
-
-	// Server-side table copy configuration. When copyTableSource is set
-	// ExecuteQuery routes through executeCopyTable instead of running SQL.
-	copyTableSource           string
-	copyTableDestination      string
-	copyTableWriteDisposition string
-
-	// JSON-encoded {column: description}. When set, ExecuteQuery updates
-	// the destination table's schema in-place with these descriptions.
-	updateTableColumnsDescription string
-	// JSON-encoded {column: [tag_id, ...]}. Combined with the above,
-	// controls which columns get which BigQuery policy tags.
-	updateTableColumnsPolicyTags string
-	// Table-level description to set on the destination table.
-	tableDescription string
-	// JSON {view: [{project, dataset}, ...]} of authorized-view grants.
-	authorizeViewToDatasets string
-	// JSON {project, dataset} of the dataset whose location to return.
-	getDatasetLocation string
-
-	// Legacy CSV ingest — separate from the new ADBC bulk-ingest API.
-	ingestPath          string
-	ingestFileDelimiter string
-	explicitSchema      []*bigquery.FieldSchema
-
-	// Python-models: Dataproc job submission / batch submission / GCS write.
-	dataprocRegion         string
-	dataprocProject        string
-	dataprocPoolingTimeout int
-
-	createBatchReqParent   string
-	createBatchReqBatchYML string
-	createBatchReqBatchId  string
-
-	submitJobReqClusterName string
-	submitJobReqGCSPath     string
-
-	writeGCSBucket     string
-	writeGCSObjectName string
-	writeGCSContent    string
-
-	createNotebookExecuteJobGscPath       string
-	createNotebookExecuteJobModelFileName string
-	createNotebookExecuteJobModelName     string
-	createNotebookExecuteJobGCSBucket     string
-	createNotebookExecuteJobTemplateId    string
-	createNotebookExecuteJobParent        string
-	createNotebookExecuteJobProject       string
-	createNotebookExecuteJobRegion        string
+	partitionMaxStreams          int32
+	partitionTargetRowsPerStream int64
 }
 
 func (st *statement) GetOptionBytes(ctx context.Context, key string) ([]byte, error) {
@@ -137,14 +90,9 @@ func (st *statement) GetOptionDouble(ctx context.Context, key string) (float64, 
 }
 
 func (st *statement) SetOptionBytes(ctx context.Context, key string, value []byte) error {
-	switch key {
-	case OptionStringIngestSchema:
-		return st.loadExplicitSchema(ctx, value)
-	default:
-		return adbc.Error{
-			Msg:  fmt.Sprintf("[BigQuery] Unknown statement option '%s'", key),
-			Code: adbc.StatusNotImplemented,
-		}
+	return adbc.Error{
+		Msg:  fmt.Sprintf("[BigQuery] Unknown statement option '%s'", key),
+		Code: adbc.StatusNotImplemented,
 	}
 }
 
@@ -167,9 +115,16 @@ func (st *statement) Close(ctx context.Context) error {
 		}
 	}
 
+	cancelErr := st.Cancel(ctx)
+	if cancelErr != nil {
+		var adbcErr adbc.Error
+		if errors.As(cancelErr, &adbcErr) && adbcErr.Code == adbc.StatusInvalidState {
+			cancelErr = nil
+		}
+	}
 	st.clearParameters()
 	st.cnxn = nil
-	return nil
+	return cancelErr
 }
 
 func (st *statement) GetOption(ctx context.Context, key string) (string, error) {
@@ -208,74 +163,6 @@ func (st *statement) GetOption(ctx context.Context, key string) (string, error) 
 		return strconv.FormatBool(st.queryConfig.DryRun), nil
 	case OptionQueryCreateSession:
 		return strconv.FormatBool(st.queryConfig.CreateSession), nil
-	case OptionQueryReservation:
-		return st.queryConfig.Reservation, nil
-	case OptionStringQueryLabels:
-		encoded, err := json.Marshal(st.queryConfig.Labels)
-		if err != nil {
-			return "", err
-		}
-		return string(encoded), nil
-	case OptionBoolQueryLinkFailedJob:
-		return strconv.FormatBool(st.linkFailedJob), nil
-	case OptionBoolUseStorageApiDisabledClient:
-		return strconv.FormatBool(st.useStorageApiDisabledClient), nil
-	case OptionStringCopyTableSource:
-		return st.copyTableSource, nil
-	case OptionStringCopyTableDestination:
-		return st.copyTableDestination, nil
-	case OptionStringCopyTableWriteDisposition:
-		return st.copyTableWriteDisposition, nil
-	case OptionJsonUpdateTableColumnsDescription:
-		return st.updateTableColumnsDescription, nil
-	case OptionJsonUpdateTableColumnsPolicyTags:
-		return st.updateTableColumnsPolicyTags, nil
-	case OptionStringUpdateTableDescriptionValue:
-		return st.tableDescription, nil
-	case OptionJsonAuthorizeViewToDatasets:
-		return st.authorizeViewToDatasets, nil
-	case OptionJsonGetDatasetLocation:
-		return st.getDatasetLocation, nil
-	case OptionStringIngestFileDelimiter:
-		return st.ingestFileDelimiter, nil
-	case OptionStringIngestPath:
-		return st.ingestPath, nil
-	case OptionStringDataprocReqRegion:
-		return st.dataprocRegion, nil
-	case OptionStringDataprocReqProject:
-		return st.dataprocProject, nil
-	case OptionStringCreateBatchReqParent:
-		return st.createBatchReqParent, nil
-	case OptionStringCreateBatchReqBatchYML:
-		return st.createBatchReqBatchYML, nil
-	case OptionStringCreateBatchReqBatchId:
-		return st.createBatchReqBatchId, nil
-	case OptionStringDataprocSubmitJobReqClusterName:
-		return st.submitJobReqClusterName, nil
-	case OptionStringDataprocSubmitJobReqGCSPath:
-		return st.submitJobReqGCSPath, nil
-	case OptionStringWriteGCSBucket:
-		return st.writeGCSBucket, nil
-	case OptionStringWriteGCSObjectName:
-		return st.writeGCSObjectName, nil
-	case OptionStringWriteGCSContent:
-		return st.writeGCSContent, nil
-	case OptionStringNotebookExecuteJobGscPath:
-		return st.createNotebookExecuteJobGscPath, nil
-	case OptionStringNotebookExecuteJobModelFileName:
-		return st.createNotebookExecuteJobModelFileName, nil
-	case OptionStringNotebookExecuteJobModelName:
-		return st.createNotebookExecuteJobModelName, nil
-	case OptionStringNotebookExecuteJobGscBucket:
-		return st.createNotebookExecuteJobGCSBucket, nil
-	case OptionStringNotebookExecuteJobTemplateId:
-		return st.createNotebookExecuteJobTemplateId, nil
-	case OptionStringNotebookExecuteJobParent:
-		return st.createNotebookExecuteJobParent, nil
-	case OptionStringNotebookExecuteJobProject:
-		return st.createNotebookExecuteJobProject, nil
-	case OptionStringNotebookExecuteJobRegion:
-		return st.createNotebookExecuteJobRegion, nil
 	case OptionBulkIngestMethod:
 		// If set at statement level, return that; otherwise fall back to connection
 		if st.bulkIngestMethod != "" {
@@ -288,6 +175,11 @@ func (st *statement) GetOption(ctx context.Context, key string) (string, error) 
 			return st.bulkIngestCompression, nil
 		}
 		return st.cnxn.GetOption(ctx, key)
+	case OptionQueryPartitionsMaxStreams, OptionQueryPartitionsTargetRowsPerStream:
+		n, err := st.GetOptionInt(ctx, key)
+		return strconv.FormatInt(n, 10), err
+	case OptionQueryJobCreationMode, OptionQueryResultsFormat, OptionQueryArrowSerializationOptionsBufferCompression:
+		return getQueryOption(&st.queryConfig, key)
 	default:
 		val, err := st.cnxn.GetOption(ctx, key)
 		if err == nil {
@@ -310,8 +202,10 @@ func (st *statement) GetOptionInt(ctx context.Context, key string) (int64, error
 		return int64(st.resultRecordBufferSize), nil
 	case OptionQueryPrefetchConcurrency:
 		return int64(st.prefetchConcurrency), nil
-	case OptionIntDataprocReqPoolingTimeout:
-		return int64(st.dataprocPoolingTimeout), nil
+	case OptionQueryPartitionsMaxStreams:
+		return int64(st.maxPartitionStreams()), nil
+	case OptionQueryPartitionsTargetRowsPerStream:
+		return st.partitionTargetRowsPerStream, nil
 	default:
 		val, err := st.cnxn.GetOptionInt(ctx, key)
 		if err == nil {
@@ -367,7 +261,7 @@ func (st *statement) SetOption(ctx context.Context, key string, v string) error 
 		if v == "" {
 			st.queryConfig.Dst = nil
 		} else {
-			val, err := stringToTable(st.cnxn, v)
+			val, err := stringToTable(st.cnxn.catalog, st.cnxn.dbSchema, v)
 			if err == nil {
 				st.queryConfig.Dst = val
 			} else {
@@ -441,88 +335,6 @@ func (st *statement) SetOption(ctx context.Context, key string, v string) error 
 		} else {
 			return err
 		}
-	case OptionQueryReservation:
-		st.queryConfig.Reservation = v
-	case OptionStringQueryLabels:
-		var labels map[string]string
-		if err := json.Unmarshal([]byte(v), &labels); err != nil {
-			return adbc.Error{
-				Code: adbc.StatusInvalidArgument,
-				Msg:  fmt.Sprintf("[bq] parse query labels JSON: %v", err),
-			}
-		}
-		st.queryConfig.Labels = labels
-	case OptionBoolQueryLinkFailedJob:
-		val, err := strconv.ParseBool(v)
-		if err != nil {
-			return err
-		}
-		st.linkFailedJob = val
-	case OptionBoolUseStorageApiDisabledClient:
-		val, err := strconv.ParseBool(v)
-		if err != nil {
-			return err
-		}
-		st.useStorageApiDisabledClient = val
-	case OptionStringCopyTableSource:
-		st.copyTableSource = v
-	case OptionStringCopyTableDestination:
-		st.copyTableDestination = v
-	case OptionStringCopyTableWriteDisposition:
-		st.copyTableWriteDisposition = v
-	case OptionJsonUpdateTableColumnsDescription:
-		st.updateTableColumnsDescription = v
-	case OptionJsonUpdateTableColumnsPolicyTags:
-		st.updateTableColumnsPolicyTags = v
-	case OptionStringUpdateTableDescriptionValue:
-		st.tableDescription = v
-	case OptionJsonAuthorizeViewToDatasets:
-		st.authorizeViewToDatasets = v
-	case OptionJsonGetDatasetLocation:
-		st.getDatasetLocation = v
-	case OptionStringIngestPath:
-		st.ingestPath = v
-	case OptionStringIngestFileDelimiter:
-		st.ingestFileDelimiter = v
-	case OptionStringDataprocReqRegion:
-		st.dataprocRegion = v
-	case OptionStringDataprocReqProject:
-		st.dataprocProject = v
-	case OptionStringCreateBatchReqParent:
-		st.createBatchReqParent = v
-	case OptionStringCreateBatchReqBatchYML:
-		st.createBatchReqBatchYML = v
-	case OptionStringCreateBatchReqBatchId:
-		st.createBatchReqBatchId = v
-	case OptionStringDataprocSubmitJobReqClusterName:
-		st.submitJobReqClusterName = v
-	case OptionStringDataprocSubmitJobReqGCSPath:
-		st.submitJobReqGCSPath = v
-	case OptionStringWriteGCSBucket:
-		st.writeGCSBucket = v
-	case OptionStringWriteGCSObjectName:
-		st.writeGCSObjectName = v
-	case OptionStringWriteGCSContent:
-		st.writeGCSContent = v
-	case OptionStringNotebookExecuteJobGscPath:
-		st.createNotebookExecuteJobGscPath = v
-	case OptionStringNotebookExecuteJobModelFileName:
-		st.createNotebookExecuteJobModelFileName = v
-	case OptionStringNotebookExecuteJobModelName:
-		st.createNotebookExecuteJobModelName = v
-	case OptionStringNotebookExecuteJobGscBucket:
-		st.createNotebookExecuteJobGCSBucket = v
-	case OptionStringNotebookExecuteJobTemplateId:
-		st.createNotebookExecuteJobTemplateId = v
-	case OptionStringNotebookExecuteJobParent:
-		st.createNotebookExecuteJobParent = v
-	case OptionStringNotebookExecuteJobProject:
-		st.createNotebookExecuteJobProject = v
-	case OptionStringNotebookExecuteJobRegion:
-		st.createNotebookExecuteJobRegion = v
-	case OptionStringIngestSchema:
-		// String-encoded schema for compatibility; prefer SetOptionBytes.
-		return st.loadExplicitSchema(ctx, []byte(v))
 	case OptionBulkIngestMethod:
 		if v != OptionValueBulkIngestMethodLoad &&
 			v != OptionValueBulkIngestMethodStorageWrite {
@@ -542,6 +354,27 @@ func (st *statement) SetOption(ctx context.Context, key string, v string) error 
 			}
 		}
 		st.bulkIngestCompression = v
+	case OptionQueryPartitionsMaxStreams, OptionQueryPartitionsTargetRowsPerStream:
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] `%s` must be a positive integer, got %q", key, v),
+			}
+		}
+		return st.setPartitionOption(key, n)
+	case OptionQueryMaxBillingTier, OptionQueryMaxBytesBilled, OptionQueryJobTimeout,
+		OptionQueryResultBufferSize, OptionQueryPrefetchConcurrency:
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] could not parse '%s' as int for option '%s'", v, key),
+			}
+		}
+		return st.SetOptionInt(ctx, key, n)
+	case OptionQueryJobCreationMode, OptionQueryResultsFormat, OptionQueryArrowSerializationOptionsBufferCompression:
+		return setQueryOption(&st.queryConfig, key, v)
 
 	default:
 		return adbc.Error{
@@ -562,14 +395,21 @@ func (st *statement) SetOptionInt(ctx context.Context, key string, value int64) 
 	case OptionQueryJobTimeout:
 		st.queryConfig.JobTimeout = time.Duration(value) * time.Millisecond
 	case OptionQueryResultBufferSize:
-		st.resultRecordBufferSize = int(value)
+		v, err := validatePositiveIntOption(key, value, maxQueryResultBufferSize)
+		if err != nil {
+			return err
+		}
+		st.resultRecordBufferSize = v
 		return nil
 	case OptionQueryPrefetchConcurrency:
-		st.prefetchConcurrency = int(value)
+		v, err := validatePositiveIntOption(key, value, math.MaxInt)
+		if err != nil {
+			return err
+		}
+		st.prefetchConcurrency = v
 		return nil
-	case OptionIntDataprocReqPoolingTimeout:
-		st.dataprocPoolingTimeout = int(value)
-		return nil
+	case OptionQueryPartitionsMaxStreams, OptionQueryPartitionsTargetRowsPerStream:
+		return st.setPartitionOption(key, value)
 	default:
 		return adbc.Error{
 			Code: adbc.StatusNotImplemented,
@@ -596,54 +436,42 @@ func (st *statement) SetSqlQuery(ctx context.Context, query string) error {
 //
 // This invalidates any prior result sets on this statement.
 func (st *statement) ExecuteQuery(ctx context.Context) (array.RecordReader, int64, error) {
-	switch {
-	case st.ingest.TableName != "":
+	ctx, execution := st.beginExecution(ctx)
+
+	if st.ingest.TableName != "" {
 		n, err := st.executeIngest(ctx)
+		st.endExecution(execution)
 		return nil, n, err
-	case st.ingestPath != "":
-		return st.executeCSVIngest(ctx)
-	case st.createBatchReqParent != "":
-		return st.executeDataprocCreateBatch(ctx)
-	case st.submitJobReqClusterName != "":
-		return st.executeSubmitJobAsOperation(ctx)
-	case st.createNotebookExecuteJobParent != "":
-		return st.executeCreateNotebookExecutionJob(ctx)
-	case st.writeGCSBucket != "":
-		return st.writeToGCS(ctx)
-	case st.copyTableSource != "":
-		return st.executeCopyTable(ctx)
-	case st.updateTableColumnsDescription != "" || st.updateTableColumnsPolicyTags != "":
-		return st.executeUpdateTableColumnsMetadata(ctx)
-	case st.tableDescription != "":
-		return st.executeUpdateTableDescription(ctx)
-	case st.authorizeViewToDatasets != "":
-		return st.executeAuthorizeViewToDatasets(ctx)
-	case st.getDatasetLocation != "":
-		return st.executeGetDatasetLocation(ctx)
-	case st.queryConfig.Q == "":
+	} else if st.queryConfig.Q == "" {
+		st.endExecution(execution)
 		return nil, -1, adbc.Error{
 			Msg:  "[bq] cannot execute without a query",
 			Code: adbc.StatusInvalidState,
 		}
 	}
 
-	ctx = context.WithValue(ctx, ContextKeyUseStorageApiDisabledClient, st.useStorageApiDisabledClient)
-	rr, totalRows, err := newRecordReader(ctx, st.cnxn.Logger, st.queryClient(), st.query(), st.params, st.parameterMode, st.cnxn.Alloc, st.resultRecordBufferSize, st.prefetchConcurrency, st.linkFailedJob)
+	rr, totalRows, err := newRecordReader(ctx, st.cnxn.Logger, st.cnxn.client, st.query(), st.params, st.parameterMode, st.cnxn.Alloc, st.resultRecordBufferSize, st.prefetchConcurrency, st)
 	st.params = nil
-	return rr, totalRows, err
+	if err != nil {
+		st.endExecution(execution)
+		return nil, totalRows, err
+	}
+	return bindExecutionReader(rr, func() { st.endExecution(execution) }), totalRows, nil
 }
 
 // ExecuteUpdate executes a statement that does not generate a result
 // set. It returns the number of rows affected if known, otherwise -1.
 func (st *statement) ExecuteUpdate(ctx context.Context) (int64, error) {
+	ctx, execution := st.beginExecution(ctx)
+	defer st.endExecution(execution)
+
 	if st.ingest.TableName != "" {
 		n, err := st.executeIngest(ctx)
 		return n, err
 	}
 
-	ctx = context.WithValue(ctx, ContextKeyUseStorageApiDisabledClient, st.useStorageApiDisabledClient)
 	if st.params == nil {
-		_, _, totalRows, err := runQuery(ctx, st.cnxn.Logger, st.queryClient(), st.query(), true, st.linkFailedJob, st.cnxn.Alloc)
+		_, _, _, totalRows, err := runQuery(ctx, st.cnxn.Logger, st.cnxn.client, st.query(), true, st)
 		if err != nil {
 			return -1, err
 		}
@@ -665,7 +493,7 @@ func (st *statement) ExecuteUpdate(ctx context.Context) (int64, error) {
 					st.queryConfig.Parameters = parameters
 				}
 
-				_, _, currentRows, err := runQuery(ctx, st.cnxn.Logger, st.queryClient(), st.query(), true, st.linkFailedJob, st.cnxn.Alloc)
+				_, _, _, currentRows, err := runQuery(ctx, st.cnxn.Logger, st.cnxn.client, st.query(), true, st)
 				if err != nil {
 					return -1, err
 				}
@@ -678,6 +506,9 @@ func (st *statement) ExecuteUpdate(ctx context.Context) (int64, error) {
 
 // ExecuteSchema gets the schema of the result set of a query without executing it.
 func (st *statement) ExecuteSchema(ctx context.Context) (*arrow.Schema, error) {
+	ctx, execution := st.beginExecution(ctx)
+	defer st.endExecution(execution)
+
 	job, err := st.dryRun(ctx)
 	if err != nil {
 		return nil, err
@@ -706,11 +537,12 @@ func (st *statement) ExecuteSchema(ctx context.Context) (*arrow.Schema, error) {
 		fields[i] = f
 	}
 
-	metadata, err := metadataFromJobStatistics(status.Statistics, job.ID())
+	metadata := make(map[string]string)
+	err = metadataFromJobStatistics(metadata, status.Statistics, job.ID())
 	if err != nil {
 		return nil, err
 	}
-	return arrow.NewSchema(fields, metadata), nil
+	return arrow.NewSchema(fields, new(arrow.MetadataFrom(metadata))), nil
 }
 
 // Prepare turns this statement into a prepared statement to be executed
@@ -742,24 +574,8 @@ func (st *statement) SetSubstraitPlan(ctx context.Context, plan []byte) error {
 	}
 }
 
-func (st *statement) queryClient() *bigquery.Client {
-	if st.useStorageApiDisabledClient {
-		// Lazily create the secondary client. If creation fails for any
-		// reason fall back to the main client; callers that strictly require
-		// pseudo-column support will surface the issue via a subsequent
-		// query error.
-		c, err := st.cnxn.getOrCreateStorageApiDisabledClient(context.Background())
-		if err != nil {
-			st.cnxn.Logger.Warn("[bq] failed to create non-storage-api client; falling back", "error", err)
-			return st.cnxn.client
-		}
-		return c
-	}
-	return st.cnxn.client
-}
-
 func (st *statement) query() *bigquery.Query {
-	query := st.queryClient().Query("")
+	query := st.cnxn.client.Query("")
 	query.QueryConfig = st.queryConfig
 	if sessionId := st.cnxn.sessionID; sessionId != nil && *sessionId != "" {
 		query.ConnectionProperties = append(query.ConnectionProperties, &bigquery.ConnectionProperty{
@@ -792,6 +608,10 @@ func arrowDataTypeToTypeKind(field arrow.Field) (bigquery.StandardSQLDataType, e
 	// https://cloud.google.com/bigquery/docs/reference/storage#arrow_schema_details
 	// https://cloud.google.com/bigquery/docs/reference/rest/v2/StandardSqlDataType#typekind
 	switch field.Type.ID() {
+	case arrow.NULL:
+		return bigquery.StandardSQLDataType{
+			TypeKind: "STRING",
+		}, nil
 	case arrow.BOOL:
 		return bigquery.StandardSQLDataType{
 			TypeKind: "BOOL",
@@ -839,7 +659,14 @@ func arrowDataTypeToTypeKind(field arrow.Field) (bigquery.StandardSQLDataType, e
 			TypeKind: "BIGNUMERIC",
 		}, nil
 	case arrow.LIST, arrow.LARGE_LIST, arrow.FIXED_SIZE_LIST, arrow.LIST_VIEW, arrow.LARGE_LIST_VIEW:
-		elemField := field.Type.(*arrow.ListType).ElemField()
+		listType, ok := field.Type.(arrow.ListLikeType)
+		if !ok {
+			return bigquery.StandardSQLDataType{}, adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] unexpected list parameter type %s", field.Type),
+			}
+		}
+		elemField := listType.ElemField()
 		elemType, err := arrowDataTypeToTypeKind(elemField)
 		if err != nil {
 			return bigquery.StandardSQLDataType{}, err
@@ -908,6 +735,8 @@ func arrowValueToQueryParameterValue(field arrow.Field, value arrow.Array, i int
 	}
 
 	switch value.DataType().ID() {
+	case arrow.NULL:
+		qpv.Value = bigquery.NullString{}
 	case arrow.BOOL:
 		if isNull {
 			qpv.Value = bigquery.NullBool{}
@@ -954,7 +783,15 @@ func arrowValueToQueryParameterValue(field arrow.Field, value arrow.Array, i int
 			qpv.Value = value.ValueStr(i)
 		}
 	case arrow.TIMESTAMP:
-		isZoned := value.DataType().(*arrow.TimestampType).TimeZone != ""
+		tsType := value.DataType().(*arrow.TimestampType)
+		isZoned := tsType.TimeZone != ""
+		toTime, err := tsType.GetToTimeFunc()
+		if err != nil {
+			return bigquery.QueryParameter{}, adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] invalid timestamp timezone: %v", err),
+			}
+		}
 		if isNull {
 			if isZoned {
 				qpv.Value = bigquery.NullTimestamp{}
@@ -962,7 +799,6 @@ func arrowValueToQueryParameterValue(field arrow.Field, value arrow.Array, i int
 				qpv.Value = bigquery.NullDateTime{}
 			}
 		} else {
-			toTime, _ := value.DataType().(*arrow.TimestampType).GetToTimeFunc()
 			ts := toTime(value.(*array.Timestamp).Value(i))
 			if isZoned {
 				// Encoded as an RFC 3339 timestamp with mandatory "Z" time zone string: 1985-04-12T23:20:50.52Z
@@ -1002,43 +838,52 @@ func arrowValueToQueryParameterValue(field arrow.Field, value arrow.Array, i int
 		} else {
 			qpv.Value = value.ValueStr(i)
 		}
-	case arrow.LIST, arrow.FIXED_SIZE_LIST, arrow.LIST_VIEW:
+	case arrow.LIST, arrow.LARGE_LIST, arrow.FIXED_SIZE_LIST, arrow.LIST_VIEW, arrow.LARGE_LIST_VIEW:
 		if isNull {
 			return parameter, adbc.Error{
 				Code: adbc.StatusNotImplemented,
 				Msg:  fmt.Sprintf("[bq] Null for parameter type %s is not yet implemented", value.DataType()),
 			}
 		}
-		start, end := value.(*array.List).ValueOffsets(i)
-		elemField := field.Type.(*arrow.ListType).ElemField()
+		listVal, ok := value.(array.ListLike)
+		if !ok {
+			return bigquery.QueryParameter{}, adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] unexpected list parameter array type %T", value),
+			}
+		}
+		listType, ok := field.Type.(arrow.ListLikeType)
+		if !ok {
+			return bigquery.QueryParameter{}, adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] unexpected list parameter type %s", field.Type),
+			}
+		}
+		start, end := listVal.ValueOffsets(i)
+		elemField := listType.ElemField()
+		listValues := listVal.ListValues()
+		if start < 0 || end < start || end > int64(listValues.Len()) {
+			return bigquery.QueryParameter{}, adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] invalid list parameter offsets [%d:%d] for child array length %d", start, end, listValues.Len()),
+			}
+		}
 		arrayValues := make([]bigquery.QueryParameterValue, end-start)
 		for row := start; row < end; row++ {
-			pv, err := arrowValueToQueryParameterValue(elemField, value.(*array.List).ListValues(), int(row))
+			pv, err := arrowValueToQueryParameterValue(elemField, listValues, int(row))
 			if err != nil {
 				return bigquery.QueryParameter{}, err
 			}
 			arrayValues[row-start].Value = pv.Value
 		}
 		qpv.ArrayValue = arrayValues
-	case arrow.LARGE_LIST_VIEW:
-		if isNull {
-			return parameter, adbc.Error{
-				Code: adbc.StatusNotImplemented,
-				Msg:  fmt.Sprintf("[bq] Null for parameter type %s is not yet implemented", value.DataType()),
-			}
+		if len(arrayValues) == 0 {
+			// cloud.google.com/go/bigquery's QueryParameterValue.toBQParamValue only
+			// serializes ArrayValue when len > 0 and falls through to paramValue(Value).
+			// Setting Value to the empty slice produces an empty bq.QueryParameterValue
+			// ({}), while qpv.Type preserves ARRAY<elem> for request serialization.
+			qpv.Value = arrayValues
 		}
-
-		start, end := value.(*array.LargeListView).ValueOffsets(i)
-		elemField := field.Type.(*arrow.LargeListType).ElemField()
-		arrayValues := make([]bigquery.QueryParameterValue, end-start)
-		for row := start; row < end; row++ {
-			pv, err := arrowValueToQueryParameterValue(elemField, value.(*array.LargeListView).ListValues(), int(row))
-			if err != nil {
-				return bigquery.QueryParameter{}, err
-			}
-			arrayValues[row-start].Value = pv.Value
-		}
-		qpv.ArrayValue = arrayValues
 	case arrow.STRUCT:
 		if isNull {
 			return parameter, adbc.Error{
@@ -1106,7 +951,8 @@ func (st *statement) Bind(_ context.Context, values arrow.RecordBatch) error {
 		if err != nil {
 			return err
 		}
-		st.params = stream
+		st.params = arrowext.DictDecodeRecordReader(st.alloc, &st.cnxn.ErrorHelper, stream)
+		stream.Release()
 	}
 	return nil
 }
@@ -1119,8 +965,7 @@ func (st *statement) Bind(_ context.Context, values arrow.RecordBatch) error {
 func (st *statement) BindStream(_ context.Context, stream array.RecordReader) error {
 	st.clearParameters()
 	if stream != nil {
-		st.params = stream
-		stream.Retain()
+		st.params = arrowext.DictDecodeRecordReader(st.alloc, &st.cnxn.ErrorHelper, stream)
 	}
 	return nil
 }
@@ -1157,14 +1002,98 @@ func (st *statement) GetParameterSchema(ctx context.Context) (*arrow.Schema, err
 // It returns the Schema of the result set, the collection of partition
 // descriptors and the number of rows affected, if known. If unknown,
 // the number of rows affected will be -1.
-//
-// If the driver does not support partitioned results, this will return
-// an error with a StatusNotImplemented code.
 func (st *statement) ExecutePartitions(ctx context.Context) (*arrow.Schema, adbc.Partitions, int64, error) {
-	return nil, adbc.Partitions{}, -1, adbc.Error{
-		Code: adbc.StatusNotImplemented,
-		Msg:  "ExecutePartitions not yet implemented for BigQuery driver",
+	ctx, execution := st.beginExecution(ctx)
+	defer st.endExecution(execution)
+
+	if st.queryConfig.Q == "" {
+		return nil, adbc.Partitions{}, -1, adbc.Error{
+			Code: adbc.StatusInvalidState,
+			Msg:  "[bq] cannot execute without a query",
+		}
 	}
+	if st.queryConfig.DryRun {
+		return nil, adbc.Partitions{}, -1, adbc.Error{
+			Code: adbc.StatusInvalidState,
+			Msg:  "[bq] ExecutePartitions does not support bigquery.query.dry_run: a dry run has no destination table to partition",
+		}
+	}
+	if st.params != nil {
+		return nil, adbc.Partitions{}, -1, adbc.Error{
+			Code: adbc.StatusNotImplemented,
+			Msg:  "[bq] ExecutePartitions does not support bound parameters",
+		}
+	}
+
+	query := st.query()
+
+	activeJob, err := st.beginJob(ctx, st.cnxn.client, &query.JobIDConfig)
+	if err != nil {
+		return nil, adbc.Partitions{}, -1, err
+	}
+	defer st.finishJob(ctx, st.cnxn.Logger, activeJob)
+
+	job, err := query.Run(ctx)
+	if err != nil {
+		return nil, adbc.Partitions{}, -1, errToAdbcErr(adbc.StatusInternal, err, "run query")
+	}
+	activeJob.setJob(job)
+
+	js, err := safeWaitForJob(ctx, st.cnxn.Logger, job)
+	if err != nil {
+		return nil, adbc.Partitions{}, -1, errToAdbcErr(adbc.StatusInternal, err, "wait for job")
+	}
+	activeJob.markFinished()
+
+	if err := js.Err(); err != nil {
+		return nil, adbc.Partitions{}, -1, errToAdbcErr(adbc.StatusInternal, err, "complete job")
+	} else if !js.Done() {
+		return nil, adbc.Partitions{}, -1, adbc.Error{
+			Code: adbc.StatusInternal,
+			Msg:  "[bq] query job did not complete",
+		}
+	}
+
+	cfg, err := job.Config()
+	if err != nil {
+		return nil, adbc.Partitions{}, -1, errToAdbcErr(adbc.StatusInternal, err, "read job config")
+	}
+	queryCfg, ok := cfg.(*bigquery.QueryConfig)
+	if !ok || queryCfg.Dst == nil {
+		return nil, adbc.Partitions{}, -1, adbc.Error{
+			Code: adbc.StatusInternal,
+			Msg:  "[bq] query job has no destination table to partition",
+		}
+	}
+
+	meta, err := queryCfg.Dst.Metadata(ctx)
+	if err != nil {
+		return nil, adbc.Partitions{}, -1, errToAdbcErr(adbc.StatusInternal, err, "read destination table metadata")
+	}
+	rowsAffected := int64(-1)
+	if meta.NumRows <= math.MaxInt64 {
+		rowsAffected = int64(meta.NumRows)
+	}
+
+	streamCount := partitionStreamCountFor(meta.NumRows, st.maxPartitionStreams(), st.partitionTargetRowsPerStream)
+	schema, streams, err := createPartitionReadSession(ctx, st.cnxn.client, queryCfg.Dst, streamCount)
+	if err != nil {
+		return nil, adbc.Partitions{}, -1, err
+	}
+
+	if meta.NumRows == 0 {
+		return schema, adbc.Partitions{}, rowsAffected, nil
+	}
+
+	partitions := adbc.Partitions{
+		NumPartitions: uint64(len(streams)),
+		PartitionIDs:  make([][]byte, len(streams)),
+	}
+	for i, streamName := range streams {
+		partitions.PartitionIDs[i] = encodePartitionDescriptor(streamName)
+	}
+
+	return schema, partitions, rowsAffected, nil
 }
 
 func (st *statement) executeIngest(ctx context.Context) (int64, error) {
@@ -1186,14 +1115,22 @@ func (st *statement) executeIngest(ctx context.Context) (int64, error) {
 	var impl driverbase.BulkIngestImpl
 
 	if method == OptionValueBulkIngestMethodStorageWrite {
+		// The separate Storage Write client uses ADC and would discard the caller's token.
+		if st.cnxn.authType == OptionValueAuthTypeAccessToken {
+			return -1, adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  "[bq] access_token authentication does not support storage_write ingestion; use load instead",
+			}
+		}
 		logger = st.cnxn.Logger.With("op", "bulkingest-storagewrite")
 		impl = &storageWriteBulkIngestImpl{
-			alloc:       st.alloc,
-			schema:      st.params.Schema(),
-			logger:      logger,
-			options:     st.ingest,
-			queryConfig: st.queryConfig,
-			client:      st.cnxn.client,
+			alloc:              st.alloc,
+			schema:             st.params.Schema(),
+			logger:             logger,
+			options:            st.ingest,
+			queryConfig:        st.queryConfig,
+			client:             st.cnxn.client,
+			storageAuthOptions: st.cnxn.getStorageAuthOptions(),
 		}
 	} else {
 		logger = st.cnxn.Logger.With("op", "bulkingest-parquet")
@@ -1202,6 +1139,7 @@ func (st *statement) executeIngest(ctx context.Context) (int64, error) {
 			options:     st.ingest,
 			queryConfig: st.queryConfig,
 			client:      st.cnxn.client,
+			statement:   st,
 		}
 	}
 	manager := &driverbase.BulkIngestManager{
@@ -1223,3 +1161,31 @@ func (st *statement) executeIngest(ctx context.Context) (int64, error) {
 }
 
 var _ adbc.GetSetOptionsWithContext = (*statement)(nil)
+
+const defaultPartitionMaxStreams = 4
+
+func (st *statement) maxPartitionStreams() int32 {
+	if st.partitionMaxStreams == 0 {
+		return defaultPartitionMaxStreams
+	}
+	return st.partitionMaxStreams
+}
+
+func (st *statement) setPartitionOption(key string, n int64) error {
+	limit := int64(math.MaxInt64)
+	if key == OptionQueryPartitionsMaxStreams {
+		limit = math.MaxInt32
+	}
+	if n <= 0 || n > limit {
+		return adbc.Error{
+			Code: adbc.StatusInvalidArgument,
+			Msg:  fmt.Sprintf("[bq] `%s` must be a positive integer of at most %d, got %d", key, limit, n),
+		}
+	}
+	if key == OptionQueryPartitionsMaxStreams {
+		st.partitionMaxStreams = int32(n)
+	} else {
+		st.partitionTargetRowsPerStream = n
+	}
+	return nil
+}

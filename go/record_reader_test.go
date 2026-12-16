@@ -23,22 +23,30 @@
 package bigquery
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"cloud.google.com/go/bigquery"
+	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	"github.com/apache/arrow-adbc/go/adbc"
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/flight"
+	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	bq "google.golang.org/api/bigquery/v2"
 	"google.golang.org/api/option"
 )
 
@@ -72,9 +80,47 @@ func TestEmptyArrowIteratorSerializedArrowSchema(t *testing.T) {
 func TestMetadataFromJobStatistics(t *testing.T) {
 	stats := sampleJobStatistics()
 
-	md, err := metadataFromJobStatistics(stats, "")
+	metadata := make(map[string]string)
+	err := metadataFromJobStatistics(metadata, stats, "")
 	require.NoError(t, err)
-	metadata := md.ToMap()
+
+	assert.Equal(t, "2026-01-02T03:04:05.000000006Z", metadata["BIGQUERY:statistics:creation_time"])
+	assert.Equal(t, "1024", metadata["BIGQUERY:statistics:total_bytes_processed"])
+	assert.Equal(t, "2000000", metadata["BIGQUERY:statistics:total_slot_duration"])
+	assert.Equal(t, "5000000", metadata["BIGQUERY:statistics:final_execution_duration"])
+	assert.Equal(t, "ENTERPRISE", metadata["BIGQUERY:statistics:edition"])
+	assert.Equal(t, "0.75", metadata["BIGQUERY:statistics:completion_ratio"])
+	assert.Equal(t, "3", metadata["BIGQUERY:statistics:query:billing_tier"])
+	assert.Equal(t, "true", metadata["BIGQUERY:statistics:query:cache_hit"])
+	assert.Equal(t, "SELECT", metadata["BIGQUERY:statistics:query:statement_type"])
+	assert.Equal(t, "2048", metadata["BIGQUERY:statistics:query:total_bytes_billed"])
+	assert.Equal(t, "4096", metadata["BIGQUERY:statistics:query:total_bytes_processed"])
+	assert.Equal(t, "PRECISE", metadata["BIGQUERY:statistics:query:total_bytes_processed_accuracy"])
+	assert.Equal(t, "6", metadata["BIGQUERY:statistics:query:num_dml_affected_rows"])
+	assert.Equal(t, "33", metadata["BIGQUERY:statistics:query:slot_millis"])
+	assert.Equal(t, "CREATE_TABLE", metadata["BIGQUERY:statistics:query:ddl_operation_performed"])
+
+	var reservationUsage []bigquery.ReservationUsage
+	require.NoError(t, json.Unmarshal([]byte(metadata["BIGQUERY:statistics:reservation_usage"]), &reservationUsage))
+	require.Len(t, reservationUsage, 1)
+	assert.Equal(t, "primary", reservationUsage[0].Name)
+	assert.Equal(t, int64(12), reservationUsage[0].SlotMillis)
+
+	var dmlStats bigquery.DMLStatistics
+	require.NoError(t, json.Unmarshal([]byte(metadata["BIGQUERY:statistics:query:dml_stats"]), &dmlStats))
+	assert.Equal(t, int64(1), dmlStats.InsertedRowCount)
+	assert.Equal(t, int64(2), dmlStats.DeletedRowCount)
+	assert.Equal(t, int64(3), dmlStats.UpdatedRowCount)
+
+	var exportStats bigquery.ExportDataStatistics
+	require.NoError(t, json.Unmarshal([]byte(metadata["BIGQUERY:statistics:query:export_data_statistics"]), &exportStats))
+	assert.Equal(t, int64(4), exportStats.FileCount)
+	assert.Equal(t, int64(5), exportStats.RowCount)
+
+	assert.NotContains(t, metadata, "BIGQUERY:statistics:query:query_plan")
+	assert.NotContains(t, metadata, "BIGQUERY:statistics:query:timeline")
+	assert.NotContains(t, metadata, "BIGQUERY:statistics:query:referenced_tables")
+	assert.NotContains(t, metadata, "BIGQUERY:statistics:query:schema")
 
 	assert.Equal(t, "2026-01-02T03:04:05.000000006Z", metadata["BIGQUERY:Statistics:CreationTime"])
 	assert.Equal(t, "1024", metadata["BIGQUERY:Statistics:TotalBytesProcessed"])
@@ -92,22 +138,22 @@ func TestMetadataFromJobStatistics(t *testing.T) {
 	assert.Equal(t, "33", metadata["BIGQUERY:Statistics:Query:SlotMillis"])
 	assert.Equal(t, "CREATE_TABLE", metadata["BIGQUERY:Statistics:Query:DDLOperationPerformed"])
 
-	var reservationUsage []bigquery.ReservationUsage
-	require.NoError(t, json.Unmarshal([]byte(metadata["BIGQUERY:Statistics:ReservationUsage"]), &reservationUsage))
-	require.Len(t, reservationUsage, 1)
-	assert.Equal(t, "primary", reservationUsage[0].Name)
-	assert.Equal(t, int64(12), reservationUsage[0].SlotMillis)
+	var legacyReservationUsage []bigquery.ReservationUsage
+	require.NoError(t, json.Unmarshal([]byte(metadata["BIGQUERY:Statistics:ReservationUsage"]), &legacyReservationUsage))
+	require.Len(t, legacyReservationUsage, 1)
+	assert.Equal(t, "primary", legacyReservationUsage[0].Name)
+	assert.Equal(t, int64(12), legacyReservationUsage[0].SlotMillis)
 
-	var dmlStats bigquery.DMLStatistics
-	require.NoError(t, json.Unmarshal([]byte(metadata["BIGQUERY:Statistics:Query:DMLStats"]), &dmlStats))
-	assert.Equal(t, int64(1), dmlStats.InsertedRowCount)
-	assert.Equal(t, int64(2), dmlStats.DeletedRowCount)
-	assert.Equal(t, int64(3), dmlStats.UpdatedRowCount)
+	var legacyDmlStats bigquery.DMLStatistics
+	require.NoError(t, json.Unmarshal([]byte(metadata["BIGQUERY:Statistics:Query:DMLStats"]), &legacyDmlStats))
+	assert.Equal(t, int64(1), legacyDmlStats.InsertedRowCount)
+	assert.Equal(t, int64(2), legacyDmlStats.DeletedRowCount)
+	assert.Equal(t, int64(3), legacyDmlStats.UpdatedRowCount)
 
-	var exportStats bigquery.ExportDataStatistics
-	require.NoError(t, json.Unmarshal([]byte(metadata["BIGQUERY:Statistics:Query:ExportDataStatistics"]), &exportStats))
-	assert.Equal(t, int64(4), exportStats.FileCount)
-	assert.Equal(t, int64(5), exportStats.RowCount)
+	var legacyExportStats bigquery.ExportDataStatistics
+	require.NoError(t, json.Unmarshal([]byte(metadata["BIGQUERY:Statistics:Query:ExportDataStatistics"]), &legacyExportStats))
+	assert.Equal(t, int64(4), legacyExportStats.FileCount)
+	assert.Equal(t, int64(5), legacyExportStats.RowCount)
 
 	assert.NotContains(t, metadata, "BIGQUERY:Statistics:Query:QueryPlan")
 	assert.NotContains(t, metadata, "BIGQUERY:Statistics:Query:Timeline")
@@ -119,26 +165,29 @@ func TestIpcReaderFromArrowIteratorAttachesJobStatisticsMetadata(t *testing.T) {
 	iter := emptyArrowIterator{}
 
 	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
-	rdr, schema, err := ipcReaderFromArrowIterator(iter, sampleJobStatistics(), "job-abc", alloc)
+	rdr, schema, err := ipcReaderFromArrowIterator(iter, &jobStatisticsSchemaEnhancer{
+		stats: sampleJobStatistics(),
+		jobID: "job-abc",
+	}, "job-abc", alloc)
 	require.NoError(t, err)
 	defer rdr.Release()
 
 	metadata := schema.Metadata().ToMap()
-	assert.Equal(t, "3", metadata["BIGQUERY:Statistics:Query:BillingTier"])
-	assert.Equal(t, "SELECT", metadata["BIGQUERY:Statistics:Query:StatementType"])
+	assert.Equal(t, "3", metadata["BIGQUERY:statistics:query:billing_tier"])
+	assert.Equal(t, "SELECT", metadata["BIGQUERY:statistics:query:statement_type"])
 	assert.Equal(t, "job-abc", metadata[MetadataKeyBigqueryQueryID])
 }
 
-func TestMakeDryRunReaderAttachesJobStatisticsMetadata(t *testing.T) {
-	rdr, err := makeDryRunReader(&bigquery.JobStatus{
-		Statistics: sampleJobStatistics(),
-	}, "dryrun-job")
+func TestDryRunArrowIteratorAttachesJobStatisticsMetadata(t *testing.T) {
+	it, err := newDryRunArrowIterator(sampleJobStatistics(), "dryrun-job")
 	require.NoError(t, err)
-	defer rdr.Release()
 
-	metadata := rdr.Schema().Metadata().ToMap()
-	assert.Equal(t, "3", metadata["BIGQUERY:Statistics:Query:BillingTier"])
-	assert.Equal(t, "SELECT", metadata["BIGQUERY:Statistics:Query:StatementType"])
+	schema, err := flight.DeserializeSchema(it.SerializedArrowSchema(), nil)
+	require.NoError(t, err)
+
+	metadata := schema.Metadata().ToMap()
+	assert.Equal(t, "3", metadata["BIGQUERY:statistics:query:billing_tier"])
+	assert.Equal(t, "SELECT", metadata["BIGQUERY:statistics:query:statement_type"])
 	assert.Equal(t, "dryrun-job", metadata[MetadataKeyBigqueryQueryID])
 }
 
@@ -179,151 +228,6 @@ func sampleJobStatistics() *bigquery.JobStatistics {
 	}
 }
 
-// Ported from dbt-labs/arrow-adbc#153.
-func TestRunQueryRecoversExistingJobAfterDuplicateInsert(t *testing.T) {
-	const (
-		projectID = "test-project"
-		location  = "us-west1"
-	)
-
-	submittedJobIDs := make(map[string]struct{})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-
-		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/bigquery/v2/projects/test-project/jobs":
-			var submitted struct {
-				JobReference struct {
-					JobID string `json:"jobId"`
-				} `json:"jobReference"`
-			}
-			if err := json.NewDecoder(r.Body).Decode(&submitted); err != nil {
-				t.Fatalf("decode submitted job: %v", err)
-			}
-			submittedJobID := submitted.JobReference.JobID
-			if submittedJobID == "" {
-				t.Fatal("expected the driver to submit a job ID")
-			}
-			if _, exists := submittedJobIDs[submittedJobID]; exists {
-				t.Errorf("expected a distinct job ID for each execution, got %q twice", submittedJobID)
-			}
-			submittedJobIDs[submittedJobID] = struct{}{}
-
-			w.WriteHeader(http.StatusConflict)
-			_, _ = fmt.Fprint(w, `{"error":{"code":409,"message":"Already Exists: Job duplicate"}}`)
-
-		case r.Method == http.MethodGet && r.URL.Path[:len("/bigquery/v2/projects/test-project/jobs/")] == "/bigquery/v2/projects/test-project/jobs/":
-			submittedJobID := r.URL.Path[len("/bigquery/v2/projects/test-project/jobs/"):]
-			_, _ = fmt.Fprintf(w, `{"configuration":{"query":{"query":"SELECT 1","useLegacySql":false}},"jobReference":{"projectId":%q,"location":%q,"jobId":%q},"status":{"state":"DONE"},"statistics":{"creationTime":"1700000000000","startTime":"1700000000100","endTime":"1700000000200"}}`, projectID, location, submittedJobID)
-
-		case r.Method == http.MethodGet && r.URL.Path[:len("/bigquery/v2/projects/test-project/queries/")] == "/bigquery/v2/projects/test-project/queries/":
-			submittedJobID := r.URL.Path[len("/bigquery/v2/projects/test-project/queries/"):]
-			_, _ = fmt.Fprintf(w, `{"jobComplete":true,"jobReference":{"projectId":%q,"location":%q,"jobId":%q},"schema":{"fields":[]},"totalRows":"0"}`, projectID, location, submittedJobID)
-
-		default:
-			t.Fatalf("unexpected BigQuery request: %s %s", r.Method, r.URL.Path)
-		}
-	}))
-	defer srv.Close()
-
-	client, err := bigquery.NewClient(
-		context.Background(),
-		projectID,
-		option.WithEndpoint(srv.URL+"/bigquery/v2/"),
-		option.WithHTTPClient(srv.Client()),
-		option.WithoutAuthentication(),
-	)
-	if err != nil {
-		t.Fatalf("create BigQuery client: %v", err)
-	}
-	defer client.Close()
-
-	query := client.Query("SELECT 1")
-	query.Location = location
-
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	ctx := context.WithValue(context.Background(), ContextKeyUseStorageApiDisabledClient, false)
-	for range 2 {
-		iterator, _, rows, err := runQuery(ctx, logger, client, query, false, false, memory.DefaultAllocator)
-		if err != nil {
-			t.Fatalf("run query after duplicate insert: %v", err)
-		}
-		if iterator == nil {
-			t.Fatal("expected an iterator for the recovered job")
-		}
-		if rows != 0 {
-			t.Fatalf("expected zero rows, got %d", rows)
-		}
-	}
-	if len(submittedJobIDs) != 2 {
-		t.Fatalf("expected two distinct submitted job IDs, got %d", len(submittedJobIDs))
-	}
-}
-
-func TestRunQueryFailedJobCarriesErrorReason(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		status     int
-		insertBody string
-		wantReason string
-	}{
-		{
-			name:       "failed job",
-			status:     http.StatusOK,
-			insertBody: `{"jobReference":{"projectId":"p","location":"US","jobId":"j"},"status":{"state":"DONE","errorResult":{"reason":"backendError","message":"injected"}}}`,
-			wantReason: "backendError",
-		},
-		{
-			name:       "request error",
-			status:     http.StatusForbidden,
-			insertBody: `{"error":{"code":403,"message":"injected","errors":[{"reason":"accessDenied"}]}}`,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method != http.MethodPost || r.URL.Path != "/bigquery/v2/projects/p/jobs" {
-					t.Errorf("unexpected BigQuery request: %s %s", r.Method, r.URL.Path)
-					w.WriteHeader(http.StatusInternalServerError)
-					return
-				}
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(tc.status)
-				_, _ = fmt.Fprint(w, tc.insertBody)
-			}))
-			defer srv.Close()
-
-			client, err := bigquery.NewClient(
-				context.Background(),
-				"p",
-				option.WithEndpoint(srv.URL+"/bigquery/v2/"),
-				option.WithHTTPClient(srv.Client()),
-				option.WithoutAuthentication(),
-			)
-			require.NoError(t, err)
-			defer client.Close()
-
-			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-			_, _, _, err = runQuery(context.Background(), logger, client, client.Query("SELECT 1"), false, true, memory.DefaultAllocator)
-
-			var adbcErr adbc.Error
-			require.True(t, errors.As(err, &adbcErr), "got %v", err)
-			var reasons []string
-			for _, detail := range adbcErr.Details {
-				if detail.Key() == ErrorDetailJobErrorReason {
-					value, _ := detail.Serialize()
-					reasons = append(reasons, string(value))
-				}
-			}
-			if tc.wantReason == "" {
-				assert.Empty(t, reasons)
-			} else {
-				assert.Equal(t, []string{tc.wantReason}, reasons)
-				assert.Contains(t, adbcErr.Msg, "(Query: https://console.cloud.google.com/")
-			}
-		})
-	}
-}
-
 type failingArrowIterator struct{}
 
 func (failingArrowIterator) Next() (*bigquery.ArrowRecordBatch, error) {
@@ -339,9 +243,616 @@ func (failingArrowIterator) SerializedArrowSchema() []byte {
 }
 
 func TestIpcReaderFromArrowIteratorPropagatesReaderError(t *testing.T) {
-	rdr, schema, err := ipcReaderFromArrowIterator(failingArrowIterator{}, &bigquery.JobStatistics{}, "job", memory.DefaultAllocator)
-
-	require.Error(t, err)
+	rdr, schema, err := ipcReaderFromArrowIterator(failingArrowIterator{}, nil, "job", memory.NewCheckedAllocator(memory.DefaultAllocator))
+	require.ErrorContains(t, err, "stream failed")
+	var adbcErr adbc.Error
+	require.ErrorAs(t, err, &adbcErr)
 	require.Nil(t, rdr)
 	require.Nil(t, schema)
+}
+
+func TestArrowValueToQueryParameterValueListVariants(t *testing.T) {
+	tests := []struct {
+		name  string
+		build func(mem memory.Allocator) (arrow.Field, arrow.Array)
+	}{
+		{
+			name: "List",
+			build: func(mem memory.Allocator) (arrow.Field, arrow.Array) {
+				b := array.NewListBuilder(mem, arrow.PrimitiveTypes.Int64)
+				defer b.Release()
+				b.Append(true)
+				b.ValueBuilder().(*array.Int64Builder).AppendValues([]int64{10, 20}, nil)
+				arr := b.NewArray()
+				return arrow.Field{Name: "p", Type: arr.DataType(), Nullable: true}, arr
+			},
+		},
+		{
+			name: "LargeList",
+			build: func(mem memory.Allocator) (arrow.Field, arrow.Array) {
+				b := array.NewLargeListBuilder(mem, arrow.PrimitiveTypes.Int64)
+				defer b.Release()
+				b.Append(true)
+				b.ValueBuilder().(*array.Int64Builder).AppendValues([]int64{10, 20}, nil)
+				arr := b.NewArray()
+				return arrow.Field{Name: "p", Type: arr.DataType(), Nullable: true}, arr
+			},
+		},
+		{
+			name: "FixedSizeList",
+			build: func(mem memory.Allocator) (arrow.Field, arrow.Array) {
+				b := array.NewFixedSizeListBuilder(mem, 2, arrow.PrimitiveTypes.Int64)
+				defer b.Release()
+				b.Append(true)
+				b.ValueBuilder().(*array.Int64Builder).AppendValues([]int64{10, 20}, nil)
+				arr := b.NewArray()
+				return arrow.Field{Name: "p", Type: arr.DataType(), Nullable: true}, arr
+			},
+		},
+		{
+			name: "ListView",
+			build: func(mem memory.Allocator) (arrow.Field, arrow.Array) {
+				b := array.NewListViewBuilder(mem, arrow.PrimitiveTypes.Int64)
+				defer b.Release()
+				b.AppendWithSize(true, 2)
+				b.ValueBuilder().(*array.Int64Builder).AppendValues([]int64{10, 20}, nil)
+				arr := b.NewArray()
+				return arrow.Field{Name: "p", Type: arr.DataType(), Nullable: true}, arr
+			},
+		},
+		{
+			name: "LargeListView",
+			build: func(mem memory.Allocator) (arrow.Field, arrow.Array) {
+				b := array.NewLargeListViewBuilder(mem, arrow.PrimitiveTypes.Int64)
+				defer b.Release()
+				b.AppendWithSize(true, 2)
+				b.ValueBuilder().(*array.Int64Builder).AppendValues([]int64{10, 20}, nil)
+				arr := b.NewArray()
+				return arrow.Field{Name: "p", Type: arr.DataType(), Nullable: true}, arr
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+			defer mem.AssertSize(t, 0)
+
+			field, arr := tc.build(mem)
+			defer arr.Release()
+
+			param, err := arrowValueToQueryParameterValue(field, arr, 0)
+			require.NoError(t, err)
+
+			qpv, ok := param.Value.(*bigquery.QueryParameterValue)
+			require.True(t, ok)
+			assert.Equal(t, "ARRAY", qpv.Type.TypeKind)
+			require.NotNil(t, qpv.Type.ArrayElementType)
+			assert.Equal(t, "INT64", qpv.Type.ArrayElementType.TypeKind)
+			require.Len(t, qpv.ArrayValue, 2)
+			assert.Equal(t, "10", qpv.ArrayValue[0].Value.(*bigquery.QueryParameterValue).Value)
+			assert.Equal(t, "20", qpv.ArrayValue[1].Value.(*bigquery.QueryParameterValue).Value)
+		})
+	}
+}
+
+func TestArrowValueToQueryParameterValueEmptyListSerialization(t *testing.T) {
+	tests := []struct {
+		name  string
+		build func(mem memory.Allocator) (arrow.Field, arrow.Array)
+	}{
+		{
+			name: "List",
+			build: func(mem memory.Allocator) (arrow.Field, arrow.Array) {
+				b := array.NewListBuilder(mem, arrow.PrimitiveTypes.Int64)
+				defer b.Release()
+				b.AppendEmptyValue()
+				arr := b.NewArray()
+				return arrow.Field{Name: "p", Type: arr.DataType(), Nullable: true}, arr
+			},
+		},
+		{
+			name: "LargeList",
+			build: func(mem memory.Allocator) (arrow.Field, arrow.Array) {
+				b := array.NewLargeListBuilder(mem, arrow.PrimitiveTypes.Int64)
+				defer b.Release()
+				b.AppendEmptyValue()
+				arr := b.NewArray()
+				return arrow.Field{Name: "p", Type: arr.DataType(), Nullable: true}, arr
+			},
+		},
+		{
+			name: "FixedSizeListZero",
+			build: func(mem memory.Allocator) (arrow.Field, arrow.Array) {
+				b := array.NewFixedSizeListBuilder(mem, 0, arrow.PrimitiveTypes.Int64)
+				defer b.Release()
+				b.Append(true)
+				arr := b.NewArray()
+				return arrow.Field{Name: "p", Type: arr.DataType(), Nullable: true}, arr
+			},
+		},
+		{
+			name: "ListView",
+			build: func(mem memory.Allocator) (arrow.Field, arrow.Array) {
+				b := array.NewListViewBuilder(mem, arrow.PrimitiveTypes.Int64)
+				defer b.Release()
+				b.AppendEmptyValue()
+				arr := b.NewArray()
+				return arrow.Field{Name: "p", Type: arr.DataType(), Nullable: true}, arr
+			},
+		},
+		{
+			name: "LargeListView",
+			build: func(mem memory.Allocator) (arrow.Field, arrow.Array) {
+				b := array.NewLargeListViewBuilder(mem, arrow.PrimitiveTypes.Int64)
+				defer b.Release()
+				b.AppendEmptyValue()
+				arr := b.NewArray()
+				return arrow.Field{Name: "p", Type: arr.DataType(), Nullable: true}, arr
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+			defer mem.AssertSize(t, 0)
+
+			field, arr := tc.build(mem)
+			defer arr.Release()
+
+			param, err := arrowValueToQueryParameterValue(field, arr, 0)
+			require.NoError(t, err)
+
+			var gotJob bq.Job
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&gotJob))
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"jobReference":{"projectId":"test-project","location":"US","jobId":"job-1"},"status":{"state":"DONE"}}`))
+			}))
+			defer srv.Close()
+
+			client, err := bigquery.NewClient(
+				context.Background(),
+				"test-project",
+				option.WithEndpoint(srv.URL+"/bigquery/v2/"),
+				option.WithHTTPClient(srv.Client()),
+				option.WithoutAuthentication(),
+			)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, client.Close()) }()
+
+			q := client.Query("SELECT ?")
+			q.Parameters = []bigquery.QueryParameter{param}
+			_, err = q.Run(context.Background())
+			require.NoError(t, err)
+
+			require.NotNil(t, gotJob.Configuration)
+			require.NotNil(t, gotJob.Configuration.Query)
+			require.Len(t, gotJob.Configuration.Query.QueryParameters, 1)
+			gotParam := gotJob.Configuration.Query.QueryParameters[0]
+			require.NotNil(t, gotParam.ParameterType)
+			assert.Equal(t, "ARRAY", gotParam.ParameterType.Type)
+			require.NotNil(t, gotParam.ParameterType.ArrayType)
+			assert.Equal(t, "INT64", gotParam.ParameterType.ArrayType.Type)
+			require.NotNil(t, gotParam.ParameterValue)
+			assert.Empty(t, gotParam.ParameterValue.ArrayValues)
+			assert.Empty(t, gotParam.ParameterValue.Value)
+		})
+	}
+}
+
+func TestArrowValueToQueryParameterValueInvalidListOffsets(t *testing.T) {
+	newInt64Child := func(mem memory.Allocator) arrow.Array {
+		vb := array.NewInt64Builder(mem)
+		defer vb.Release()
+		vb.AppendValues([]int64{10, 20}, nil)
+		return vb.NewArray()
+	}
+
+	for _, tc := range []struct {
+		name    string
+		offsets []int32
+		sizes   []int32
+	}{
+		{name: "NonMonotonicListOffsets", offsets: []int32{2, 0}},
+		{name: "OutOfBoundsListOffsets", offsets: []int32{0, 10}},
+		{name: "NegativeListViewSize", offsets: []int32{0}, sizes: []int32{-1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+			defer mem.AssertSize(t, 0)
+
+			child := newInt64Child(mem)
+			defer child.Release()
+
+			offsetsBuf := memory.NewResizableBuffer(mem)
+			defer offsetsBuf.Release()
+			offsetsBuf.Resize(len(tc.offsets) * arrow.Int32SizeBytes)
+			copy(arrow.Int32Traits.CastFromBytes(offsetsBuf.Bytes()), tc.offsets)
+
+			var (
+				dt  arrow.DataType
+				arr arrow.Array
+			)
+			if tc.sizes != nil {
+				sizesBuf := memory.NewResizableBuffer(mem)
+				defer sizesBuf.Release()
+				sizesBuf.Resize(len(tc.sizes) * arrow.Int32SizeBytes)
+				copy(arrow.Int32Traits.CastFromBytes(sizesBuf.Bytes()), tc.sizes)
+
+				dt = arrow.ListViewOf(arrow.PrimitiveTypes.Int64)
+				data := array.NewData(dt, 1, []*memory.Buffer{nil, offsetsBuf, sizesBuf}, []arrow.ArrayData{child.Data()}, 0, 0)
+				defer data.Release()
+				arr = array.NewListViewData(data)
+			} else {
+				dt = arrow.ListOf(arrow.PrimitiveTypes.Int64)
+				data := array.NewData(dt, 1, []*memory.Buffer{nil, offsetsBuf}, []arrow.ArrayData{child.Data()}, 0, 0)
+				defer data.Release()
+				arr = array.NewListData(data)
+			}
+			defer arr.Release()
+
+			_, err := arrowValueToQueryParameterValue(arrow.Field{Name: "p", Type: dt}, arr, 0)
+			requireStatus(t, err, adbc.StatusInvalidArgument)
+		})
+	}
+}
+
+func TestArrowValueToQueryParameterValueInvalidTimestampTimezone(t *testing.T) {
+	for _, isNull := range []bool{false, true} {
+		name := "NonNull"
+		if isNull {
+			name = "Null"
+		}
+		t.Run(name, func(t *testing.T) {
+			mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+			defer mem.AssertSize(t, 0)
+
+			tsType := &arrow.TimestampType{Unit: arrow.Microsecond, TimeZone: "Invalid/Zone"}
+			b := array.NewTimestampBuilder(mem, tsType)
+			defer b.Release()
+			if isNull {
+				b.AppendNull()
+			} else {
+				b.Append(1_000_000)
+			}
+
+			arr := b.NewArray()
+			defer arr.Release()
+
+			_, err := arrowValueToQueryParameterValue(arrow.Field{Name: "ts", Type: tsType, Nullable: true}, arr, 0)
+			requireStatus(t, err, adbc.StatusInvalidArgument)
+		})
+	}
+}
+
+func TestPositiveIntOptionValidation(t *testing.T) {
+	ctx := context.Background()
+	cnxn := &connectionImpl{resultRecordBufferSize: 200, prefetchConcurrency: 10}
+	stmt := &statement{resultRecordBufferSize: 200, prefetchConcurrency: 10}
+
+	for _, bad := range []int64{-1, 0, maxQueryResultBufferSize + 1} {
+		requireStatus(t, cnxn.SetOptionInt(ctx, OptionQueryResultBufferSize, bad), adbc.StatusInvalidArgument)
+		requireStatus(t, stmt.SetOptionInt(ctx, OptionQueryResultBufferSize, bad), adbc.StatusInvalidArgument)
+	}
+	for _, bad := range []int64{-1, 0} {
+		requireStatus(t, cnxn.SetOptionInt(ctx, OptionQueryPrefetchConcurrency, bad), adbc.StatusInvalidArgument)
+		requireStatus(t, stmt.SetOptionInt(ctx, OptionQueryPrefetchConcurrency, bad), adbc.StatusInvalidArgument)
+	}
+	require.Equal(t, 200, cnxn.resultRecordBufferSize)
+	require.Equal(t, 10, stmt.prefetchConcurrency)
+
+	require.NoError(t, cnxn.SetOptionInt(ctx, OptionQueryResultBufferSize, maxQueryResultBufferSize))
+	require.NoError(t, stmt.SetOptionInt(ctx, OptionQueryPrefetchConcurrency, 1))
+
+	_, err := newStreamingReader(ctx, nil, arrow.NewSchema(nil, nil), 0, func(context.Context, chan<- arrow.RecordBatch) error { return nil })
+	requireStatus(t, err, adbc.StatusInvalidArgument)
+}
+
+var int64TestSchema = arrow.NewSchema([]arrow.Field{{Name: "v", Type: arrow.PrimitiveTypes.Int64}}, nil)
+
+type hookRecordReader struct {
+	array.RecordReader
+
+	onNext func(step int) bool
+	step   int
+}
+
+func (r *hookRecordReader) Next() bool {
+	r.step++
+	if r.onNext != nil && !r.onNext(r.step) {
+		return false
+	}
+	return r.RecordReader.Next()
+}
+
+func jsonRecordReader(alloc memory.Allocator, schema *arrow.Schema, jsons ...string) (array.RecordReader, error) {
+	recs := make([]arrow.RecordBatch, 0, len(jsons))
+	defer func() {
+		for _, r := range recs {
+			r.Release()
+		}
+	}()
+	for _, j := range jsons {
+		rec, _, err := array.RecordFromJSON(alloc, schema, strings.NewReader(j))
+		if err != nil {
+			return nil, err
+		}
+		recs = append(recs, rec)
+	}
+	return array.NewRecordReader(schema, recs)
+}
+
+func TestStreamingReaderBackpressureErrorAndRelease(t *testing.T) {
+	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer alloc.AssertSize(t, 0)
+
+	newSource := func(n int) array.RecordReader {
+		src, err := jsonRecordReader(alloc, int64TestSchema, slices.Repeat([]string{`[{"v": 1}]`}, n)...)
+		require.NoError(t, err)
+		return src
+	}
+
+	// Exceeding buffer size (5 batches > buffer 1) must stream without deadlock.
+	src := newSource(5)
+	rdr, err := newStreamingReader(context.Background(), nil, int64TestSchema, 1, func(ctx context.Context, ch chan<- arrow.RecordBatch) error {
+		return pumpRecordBatches(ctx, src, ch)
+	})
+	require.NoError(t, err)
+	count := 0
+	for rdr.Next() {
+		count++
+	}
+	require.Equal(t, 5, count)
+	require.NoError(t, rdr.Err())
+	rdr.Release()
+
+	// Mid-stream error propagates without send-on-closed-channel panic or leak.
+	errBoom := errors.New("boom")
+	src = newSource(3)
+	rdr, err = newStreamingReader(context.Background(), nil, int64TestSchema, 1, func(ctx context.Context, ch chan<- arrow.RecordBatch) error {
+		if err := pumpRecordBatches(ctx, src, ch); err != nil {
+			return err
+		}
+		return errBoom
+	})
+	require.NoError(t, err)
+	for rdr.Next() {
+	}
+	require.ErrorIs(t, rdr.Err(), errBoom)
+	rdr.Release()
+
+	// Early Release() while producer is blocked drains buffered batches with 0 leaks.
+	src = newSource(10)
+	rdr, err = newStreamingReader(context.Background(), nil, int64TestSchema, 1, func(ctx context.Context, ch chan<- arrow.RecordBatch) error {
+		return pumpRecordBatches(ctx, src, ch)
+	})
+	require.NoError(t, err)
+	require.True(t, rdr.Next())
+	rdr.Release()
+}
+
+func TestParameterizedRecordReaderDoesNotLookAhead(t *testing.T) {
+	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer alloc.AssertSize(t, 0)
+
+	baseParams, err := jsonRecordReader(alloc, int64TestSchema, `[{"v": 1}]`, `[{"v": 2}]`)
+	require.NoError(t, err)
+
+	allowSecond := make(chan struct{})
+	params := &hookRecordReader{
+		RecordReader: baseParams,
+		onNext: func(step int) bool {
+			if step == 2 {
+				<-allowSecond
+			}
+			return true
+		},
+	}
+
+	execRow := func(_ context.Context, batch arrow.RecordBatch, row int) (array.RecordReader, *arrow.Schema, int64, bool, error) {
+		val := batch.Column(0).(*array.Int64).Value(row) * 10
+		src, err := jsonRecordReader(alloc, int64TestSchema, fmt.Sprintf(`[{"v": %d}]`, val))
+		return src, int64TestSchema, 1, false, err
+	}
+
+	rdr, totalRows, err := newParameterizedRecordReader(context.Background(), params, 1, 1, execRow)
+	require.NoError(t, err)
+	require.Equal(t, int64(-1), totalRows)
+
+	require.True(t, rdr.Next())
+	require.Equal(t, int64(10), rdr.RecordBatch().Column(0).(*array.Int64).Value(0))
+	close(allowSecond)
+
+	require.True(t, rdr.Next())
+	require.Equal(t, int64(20), rdr.RecordBatch().Column(0).(*array.Int64).Value(0))
+	require.False(t, rdr.Next())
+	require.NoError(t, rdr.Err())
+	rdr.Release()
+}
+
+func TestReaderReleaseCancelsInitialReadContext(t *testing.T) {
+	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer alloc.AssertSize(t, 0)
+
+	params, err := jsonRecordReader(alloc, int64TestSchema, `[{"v": 1}]`)
+	require.NoError(t, err)
+
+	blocked := make(chan struct{})
+	execRow := func(ctx context.Context, _ arrow.RecordBatch, _ int) (array.RecordReader, *arrow.Schema, int64, bool, error) {
+		base, err := jsonRecordReader(alloc, int64TestSchema, `[{"v": 42}]`)
+		if err != nil {
+			return nil, nil, -1, false, err
+		}
+		return &hookRecordReader{
+			RecordReader: base,
+			onNext: func(step int) bool {
+				if step == 2 {
+					close(blocked)
+					<-ctx.Done()
+					return false
+				}
+				return true
+			},
+		}, int64TestSchema, 1, false, nil
+	}
+
+	parentCtx, parentCancel := context.WithCancel(context.Background())
+	defer parentCancel()
+	inner, _, err := newParameterizedRecordReader(parentCtx, params, 1, 1, execRow)
+	require.NoError(t, err)
+	wrapped := bindExecutionReader(inner, parentCancel)
+
+	require.True(t, wrapped.Next())
+	<-blocked
+
+	released := make(chan struct{})
+	go func() {
+		defer close(released)
+		wrapped.Release()
+	}()
+	select {
+	case <-released:
+	case <-time.After(5 * time.Second):
+		parentCancel()
+		<-released
+		t.Fatal("Release deadlocked waiting for initial source context cancellation")
+	}
+}
+
+func TestParameterizedRecordReaderSchemaValidation(t *testing.T) {
+	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer alloc.AssertSize(t, 0)
+
+	// Differing per-job top-level metadata succeeds.
+	params, err := jsonRecordReader(alloc, int64TestSchema, `[{"v": 1}, {"v": 2}]`)
+	require.NoError(t, err)
+	rdr, _, err := newParameterizedRecordReader(context.Background(), params, 1, 1, func(_ context.Context, batch arrow.RecordBatch, row int) (array.RecordReader, *arrow.Schema, int64, bool, error) {
+		val := batch.Column(0).(*array.Int64).Value(row)
+		md := arrow.MetadataFrom(map[string]string{MetadataKeyBigqueryQueryID: fmt.Sprintf("job-%d", val)})
+		s := arrow.NewSchema(int64TestSchema.Fields(), &md)
+		src, err := jsonRecordReader(alloc, s, fmt.Sprintf(`[{"v": %d}]`, val))
+		return src, s, 1, false, err
+	})
+	require.NoError(t, err)
+	count := 0
+	for rdr.Next() {
+		count++
+	}
+	require.Equal(t, 2, count)
+	require.NoError(t, rdr.Err())
+	rdr.Release()
+
+	// Incompatible column type surfaces StatusInternal without leaking.
+	strSchema := arrow.NewSchema([]arrow.Field{{Name: "v", Type: arrow.BinaryTypes.String}}, nil)
+	params, err = jsonRecordReader(alloc, int64TestSchema, `[{"v": 1}, {"v": 2}]`)
+	require.NoError(t, err)
+	rdr, _, err = newParameterizedRecordReader(context.Background(), params, 1, 1, func(_ context.Context, _ arrow.RecordBatch, row int) (array.RecordReader, *arrow.Schema, int64, bool, error) {
+		if row == 0 {
+			src, err := jsonRecordReader(alloc, int64TestSchema, `[{"v": 10}]`)
+			return src, int64TestSchema, 1, false, err
+		}
+		src, err := jsonRecordReader(alloc, strSchema, `[{"v": "oops"}]`)
+		return src, strSchema, 1, false, err
+	})
+	require.NoError(t, err)
+	require.True(t, rdr.Next())
+	require.False(t, rdr.Next())
+	requireStatus(t, rdr.Err(), adbc.StatusInternal)
+	rdr.Release()
+}
+
+type fakeReadRowsStream struct {
+	onRecv func(step int) (*storagepb.ReadRowsResponse, error)
+	step   int
+}
+
+func (s *fakeReadRowsStream) Recv() (*storagepb.ReadRowsResponse, error) {
+	s.step++
+	return s.onRecv(s.step)
+}
+
+func TestReadRowsArrowIteratorEarlyReleaseWithFullBuffer(t *testing.T) {
+	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer alloc.AssertSize(t, 0)
+
+	// Serialize one valid Arrow IPC schema and batch for ReadRows responses.
+	schemaBytes := flight.SerializeSchema(int64TestSchema, alloc)
+	schemaBytes = schemaBytes[:len(schemaBytes)-8]
+	rec, _, err := array.RecordFromJSON(alloc, int64TestSchema, strings.NewReader(`[{"v": 1}]`))
+	require.NoError(t, err)
+	var buf bytes.Buffer
+	w := ipc.NewWriter(&buf, ipc.WithSchema(int64TestSchema), ipc.WithAllocator(alloc))
+	require.NoError(t, w.Write(rec))
+	rec.Release()
+	require.NoError(t, w.Close())
+	batchBytes := buf.Bytes()[len(schemaBytes) : buf.Len()-8]
+
+	for _, tc := range []struct {
+		name      string
+		fourthErr error
+	}{
+		{name: "blocked_on_batch_send"},
+		{name: "blocked_on_error_send", fourthErr: errors.New("stream error")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			streamCtx, cancelFn := context.WithCancel(context.Background())
+			defer cancelFn()
+
+			ready := make(chan struct{})
+			stream := &fakeReadRowsStream{
+				onRecv: func(step int) (*storagepb.ReadRowsResponse, error) {
+					switch step {
+					case 1:
+						return &storagepb.ReadRowsResponse{
+							Schema: &storagepb.ReadRowsResponse_ArrowSchema{
+								ArrowSchema: &storagepb.ArrowSchema{SerializedSchema: slices.Clone(schemaBytes)},
+							},
+							Rows: &storagepb.ReadRowsResponse_ArrowRecordBatch{
+								ArrowRecordBatch: &storagepb.ArrowRecordBatch{SerializedRecordBatch: batchBytes},
+							},
+						}, nil
+					case 2, 3:
+						return &storagepb.ReadRowsResponse{
+							Rows: &storagepb.ReadRowsResponse_ArrowRecordBatch{
+								ArrowRecordBatch: &storagepb.ArrowRecordBatch{SerializedRecordBatch: batchBytes},
+							},
+						}, nil
+					case 4:
+						close(ready)
+						if tc.fourthErr != nil {
+							return nil, tc.fourthErr
+						}
+						return &storagepb.ReadRowsResponse{
+							Rows: &storagepb.ReadRowsResponse_ArrowRecordBatch{
+								ArrowRecordBatch: &storagepb.ArrowRecordBatch{SerializedRecordBatch: batchBytes},
+							},
+						}, nil
+					default:
+						return nil, io.EOF
+					}
+				},
+			}
+
+			it, err := newReadRowsArrowIteratorFromStream(streamCtx, stream, "stream", nil)
+			require.NoError(t, err)
+			ipcRdr, schema, err := ipcReaderFromArrowIterator(it, nil, "job", alloc)
+			require.NoError(t, err)
+			rdr, err := newStreamingReader(streamCtx, cancelFn, schema, 1, func(ctx context.Context, ch chan<- arrow.RecordBatch) error {
+				return pumpRecordBatches(ctx, ipcRdr, ch)
+			})
+			require.NoError(t, err)
+
+			// Wait until ch (cap 1) and batchCh (cap 1) are full and ReadRows enters send #4.
+			<-ready
+			rdr.Release()
+
+			select {
+			case <-it.done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("readRowsArrowIterator goroutine leaked after early Release with full buffer")
+			}
+		})
+	}
 }

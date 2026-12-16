@@ -15,6 +15,7 @@
 package bigquery
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -23,6 +24,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -32,7 +34,95 @@ import (
 	"github.com/googleapis/gax-go/v2"
 	"github.com/googleapis/gax-go/v2/apierror"
 	"google.golang.org/api/googleapi"
+	"google.golang.org/grpc/codes"
 )
+
+const (
+	redactedValue             = "[REDACTED]"
+	parseLocationHeaderPrefix = "failed to parse Location header "
+)
+
+// sanitizeURL strips userinfo, query parameters, and fragments from rawURL.
+// Unparsable or opaque URLs (including schemeless host:port/path values) are
+// replaced with redactedValue.
+func sanitizeURL(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Opaque != "" {
+		return redactedValue
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	return u.String()
+}
+
+// redactURLs returns err.Error() with every *url.Error URL and malformed
+// redirect Location error in err's tree sanitized.
+func redactURLs(err error) string {
+	if err == nil {
+		return ""
+	}
+	type replacement struct {
+		raw   string
+		clean string
+	}
+	var urlReplacements []replacement
+	var msgReplacements []replacement
+	var walk func(error)
+	walk = func(e error) {
+		if e == nil {
+			return
+		}
+		switch x := e.(type) {
+		case *url.Error:
+			if clean := sanitizeURL(x.URL); x.URL != "" && clean != x.URL {
+				urlReplacements = append(urlReplacements, replacement{raw: x.URL, clean: clean})
+			}
+			walk(x.Err)
+		case interface{ Unwrap() []error }:
+			for _, c := range x.Unwrap() {
+				walk(c)
+			}
+		case interface{ Unwrap() error }:
+			walk(x.Unwrap())
+		default:
+			// net/http wraps malformed redirect Location headers as plain text
+			// ("failed to parse Location header %q: %v") without wrapping *url.Error.
+			if s := e.Error(); strings.HasPrefix(s, parseLocationHeaderPrefix) {
+				msgReplacements = append(msgReplacements, replacement{
+					raw:   s,
+					clean: strings.TrimSpace(parseLocationHeaderPrefix),
+				})
+			}
+		}
+	}
+	walk(err)
+	if len(urlReplacements) == 0 && len(msgReplacements) == 0 {
+		return err.Error()
+	}
+	msg := err.Error()
+	slices.SortFunc(msgReplacements, func(a, b replacement) int {
+		return cmp.Compare(len(b.raw), len(a.raw))
+	})
+	for _, r := range msgReplacements {
+		msg = strings.ReplaceAll(msg, r.raw, r.clean)
+	}
+	// Replace longest raw URLs first so a shorter prefix URL cannot clobber a
+	// longer URL before it is matched. Replace quoted forms before unquoted ones
+	// because (*url.Error).Error formats URLs with %q.
+	slices.SortFunc(urlReplacements, func(a, b replacement) int {
+		return cmp.Compare(len(b.raw), len(a.raw))
+	})
+	for _, r := range urlReplacements {
+		msg = strings.ReplaceAll(msg, strconv.Quote(r.raw), strconv.Quote(r.clean))
+	}
+	for _, r := range urlReplacements {
+		msg = strings.ReplaceAll(msg, r.raw, r.clean)
+	}
+	return msg
+}
 
 func quoteIdentifier(ident string) string {
 	return fmt.Sprintf("`%s`", strings.ReplaceAll(ident, "`", "\\`"))
@@ -58,7 +148,7 @@ func safeWaitForJob(ctx context.Context, logger *slog.Logger, job *bigquery.Job)
 
 	// dry-run jobs already have a status. as an optimization, poll LastStatus (which is a simple getter)
 	js = job.LastStatus()
-	if js.Err() != nil || js.Done() {
+	if js != nil && (js.Err() != nil || js.Done()) {
 		logger.DebugContext(ctx, "job complete", "id", job.ID())
 		return js, nil
 	}
@@ -81,16 +171,16 @@ func safeWaitForJob(ctx context.Context, logger *slog.Logger, job *bigquery.Job)
 			// here because job.Status does not behave like job.Wait
 			// and does not put the job's error into the API call's
 			// error.
-			if isRetryableError(err, jobStatusRetryReasons) {
+			if isRetryableError(err) {
 				duration := backoff.Pause()
-				logger.DebugContext(ctx, "retry job", "id", job.ID(), "backoff", duration, "error", err)
+				logger.DebugContext(ctx, "retry job", "id", job.ID(), "backoff", duration, "error", redactURLs(err))
 				if err := gax.Sleep(ctx, duration); err != nil {
 					return nil, err
 				}
 
 				continue
 			}
-			logger.DebugContext(ctx, "job failed", "id", job.ID(), "error", err)
+			logger.DebugContext(ctx, "job failed", "id", job.ID(), "error", redactURLs(err))
 			return nil, errToAdbcErr(adbc.StatusInternal, err, "poll job status")
 		}
 
@@ -108,23 +198,8 @@ func safeWaitForJob(ctx context.Context, logger *slog.Logger, job *bigquery.Job)
 	return
 }
 
-var (
-	// jobStatusRetryReasons are the error reasons retried when polling job
-	// status. rateLimitExceeded is deliberately absent: a job that fails with
-	// it would otherwise be polled forever (see safeWaitForJob).
-	jobStatusRetryReasons = []string{"backendError", "internalError"}
-
-	// defaultRetryReasons are the reasons bigquery.Client retries for its
-	// non-job API calls, such as tables.list:
-	// https://github.com/googleapis/google-cloud-go/blob/bigquery/v1.85.0/bigquery/bigquery.go#L254-L255
-	defaultRetryReasons = []string{"backendError", "rateLimitExceeded"}
-)
-
-// isRetryableError reports whether err is transient, retrying structured
-// errors whose first reason is in retryableReasons.
-func isRetryableError(err error, retryableReasons []string) bool {
-	// Modeled on retryableError in bigquery.go:
-	// https://github.com/googleapis/google-cloud-go/blob/bigquery/v1.85.0/bigquery/bigquery.go#L269-L325
+func isRetryableError(err error) bool {
+	// Modeled on retryableError in bigquery.go
 	switch {
 	case err == nil:
 		return false
@@ -134,6 +209,7 @@ func isRetryableError(err error, retryableReasons []string) bool {
 		return true
 	}
 
+	retryableReasons := []string{"backendError", "internalError"}
 	switch e := err.(type) {
 	case *googleapi.Error:
 		var reason string
@@ -162,51 +238,18 @@ func isRetryableError(err error, retryableReasons []string) bool {
 		}
 	}
 
-	return isRetryableError(errors.Unwrap(err), retryableReasons)
-}
-
-// clientBackoff is the backoff bigquery.Client uses when retrying API calls:
-// https://github.com/googleapis/google-cloud-go/blob/bigquery/v1.85.0/bigquery/bigquery.go#L238-L252
-var clientBackoff = gax.Backoff{
-	Initial:    1 * time.Second,
-	Max:        32 * time.Second,
-	Multiplier: 2,
-}
-
-// doWithRetry calls a generated REST API call
-// https://github.com/googleapis/google-cloud-go/blob/bigquery/v1.85.0/bigquery/dataset.go#L658-L675
-// https://github.com/googleapis/google-api-go-client/blob/v0.287.1/internal/gensupport/send.go#L85-L97
-func doWithRetry[T any](ctx context.Context, do func(...googleapi.CallOption) (T, error), retryableReasons []string) (T, error) {
-	var res T
-	var lastErr error // lastErr is the raw error returned from the last call being retried
-	err := gax.Invoke(ctx, func(context.Context, gax.CallSettings) error {
-		res, lastErr = do()
-		return lastErr
-	}, gax.WithRetry(func() gax.Retryer {
-		return gax.OnErrorFunc(clientBackoff, func(err error) bool {
-			return isRetryableError(err, retryableReasons)
-		})
-	}))
-
-	// err returned from gax.Invoke could be either a context end error (context.Canceled / DeadlineExceeded)
-	// or a wrapped error if the lastErr is not retried
-	// https://github.com/googleapis/google-cloud-go/blob/v0.123.0/internal/retry.go#L35-L55
-	// https://github.com/googleapis/gax-go/blob/v2.23.0/v2/invoke.go#L121-L123
-	if err != nil && lastErr != nil && !errors.Is(err, lastErr) {
-		return res, errors.Join(err, lastErr)
-	}
-	return res, lastErr
+	return isRetryableError(errors.Unwrap(err))
 }
 
 // errToAdbcErr converts an error to an ADBC error, using the metadata from
 // Google API errors if possible and including the supplied context
 func errToAdbcErr(defaultStatus adbc.Status, err error, errContext string, contextArgs ...any) error {
-	if errors.Is(err, adbc.Error{}) {
-		return err
+	if adbcErr, ok := errors.AsType[adbc.Error](err); ok {
+		return adbcErr
 	} else if errors.Is(err, context.Canceled) {
 		return adbc.Error{
 			Code: adbc.StatusCancelled,
-			Msg:  fmt.Sprintf("[bq] cancelled %s: %s", fmt.Sprintf(errContext, contextArgs...), err.Error()),
+			Msg:  fmt.Sprintf("[bq] cancelled %s: %s", fmt.Sprintf(errContext, contextArgs...), redactURLs(err)),
 		}
 	} else if errors.Is(err, context.DeadlineExceeded) {
 		return adbc.Error{
@@ -227,21 +270,87 @@ func errToAdbcErr(defaultStatus adbc.Status, err error, errContext string, conte
 	if httpErr, ok := errors.AsType[*googleapi.Error](err); ok {
 		statusCode = httpErr.Code
 		fmt.Fprintf(&msg, "%d %s: %s", httpErr.Code, http.StatusText(httpErr.Code), httpErr.Message)
+		if httpErr.Code == http.StatusForbidden {
+			for _, item := range httpErr.Errors {
+				switch item.Reason {
+				case "accessDenied", "billingNotEnabled", "blocked":
+					adbcErr.Code = adbc.StatusUnauthorized
+				}
+			}
+		}
 	} else if apiErr, ok := errors.AsType[*apierror.APIError](err); ok {
 		// Despite all the structure inside the error, there isn't a great way to
 		// extract or map it onto anything (e.g. there are two types of errors
 		// depending on whether HTTP or gRPC is used, but you can't actually
 		// branch on that because the HTTP error is not exposed to you)
-		msg.WriteString(apiErr.Error())
-	} else if urlErr, ok := errors.AsType[*url.Error](err); ok {
-		cleanURL := urlErr.URL
-		if url, err := url.Parse(urlErr.URL); err == nil {
-			url.RawQuery = ""
-			cleanURL = url.String()
+		st := apiErr.GRPCStatus()
+		if st != nil {
+			fmt.Fprintf(&msg, "%s: %s", st.Code().String(), st.Message())
+			// use HTTP error codes for consistency
+			// https://github.com/googleapis/googleapis/blob/d10ac9249540add035ce07b6a54028ab643e1532/google/rpc/code.proto#L32
+			switch st.Code() {
+			case codes.Aborted:
+				adbcErr.Code = adbc.StatusCancelled
+				statusCode = http.StatusConflict
+			case codes.AlreadyExists:
+				adbcErr.Code = adbc.StatusAlreadyExists
+				statusCode = http.StatusConflict
+			case codes.Canceled:
+				adbcErr.Code = adbc.StatusCancelled
+				statusCode = 499 // ClientCancelledRequest
+			case codes.DataLoss:
+				adbcErr.Code = adbc.StatusInternal
+				statusCode = http.StatusInternalServerError
+			case codes.DeadlineExceeded:
+				adbcErr.Code = adbc.StatusTimeout
+				statusCode = http.StatusGatewayTimeout
+			case codes.FailedPrecondition:
+				adbcErr.Code = adbc.StatusInvalidArgument
+				statusCode = http.StatusBadRequest
+			case codes.Internal:
+				adbcErr.Code = adbc.StatusInternal
+				statusCode = http.StatusInternalServerError
+			case codes.InvalidArgument:
+				adbcErr.Code = adbc.StatusInvalidArgument
+				statusCode = http.StatusBadRequest
+			case codes.NotFound:
+				adbcErr.Code = adbc.StatusNotFound
+				statusCode = http.StatusNotFound
+			case codes.OK:
+				adbcErr.Code = adbc.StatusUnknown
+				statusCode = http.StatusInternalServerError
+			case codes.OutOfRange:
+				adbcErr.Code = adbc.StatusInvalidArgument
+				statusCode = http.StatusBadRequest
+			case codes.PermissionDenied:
+				adbcErr.Code = adbc.StatusUnauthorized
+				statusCode = http.StatusForbidden
+			case codes.ResourceExhausted:
+				adbcErr.Code = adbc.StatusInternal
+				statusCode = http.StatusTooManyRequests
+			case codes.Unauthenticated:
+				adbcErr.Code = adbc.StatusUnauthenticated
+				statusCode = http.StatusUnauthorized
+			case codes.Unavailable:
+				adbcErr.Code = adbc.StatusIO
+				statusCode = http.StatusServiceUnavailable
+			case codes.Unimplemented:
+				adbcErr.Code = adbc.StatusNotImplemented
+				statusCode = http.StatusNotImplemented
+			case codes.Unknown:
+				adbcErr.Code = adbc.StatusUnknown
+				statusCode = http.StatusInternalServerError
+			default:
+				adbcErr.Code = adbc.StatusUnknown
+				statusCode = http.StatusInternalServerError
+			}
+		} else {
+			msg.WriteString(redactURLs(apiErr))
 		}
-		fmt.Fprintf(&msg, "failed to %s %s", urlErr.Op, cleanURL)
+	} else if urlErr, ok := errors.AsType[*url.Error](err); ok {
+		fmt.Fprintf(&msg, "failed to %s %s", urlErr.Op, sanitizeURL(urlErr.URL))
 		if urlErr.Err != nil {
-			fmt.Fprintf(&msg, ": %s", urlErr.Err.Error())
+			fmt.Fprintf(&msg, ": %s", redactURLs(urlErr.Err))
 		}
 	} else if bqErr, ok := errors.AsType[*bigquery.Error](err); ok {
 		fmt.Fprintf(&msg, "%s: %s (%s)", bqErr.Reason, bqErr.Message, bqErr.Location)
@@ -267,7 +376,7 @@ func errToAdbcErr(defaultStatus adbc.Status, err error, errContext string, conte
 			adbcErr.Code = adbc.StatusTimeout
 		}
 	} else {
-		msg.WriteString(err.Error())
+		msg.WriteString(redactURLs(err))
 	}
 
 	if authErr, ok := errors.AsType[*auth.Error](err); ok && statusCode <= 0 {
@@ -317,9 +426,13 @@ func retryWithBackoff(ctx context.Context, context string, maxAttempts int, back
 		attempt++
 
 		if attempt >= maxAttempts {
+			msg := fmt.Sprintf("[bq] could not %s: maximum retry attempts exceeded", context)
+			if err != nil {
+				msg += ": " + redactURLs(err)
+			}
 			return adbc.Error{
 				Code: adbc.StatusInternal,
-				Msg:  fmt.Sprintf("[bq] could not %s: maximum retry attempts exceeded: %v", context, err),
+				Msg:  msg,
 			}
 		}
 	}
@@ -332,4 +445,37 @@ func retry(ctx context.Context, context string, f func() (bool, error)) error {
 		Max:        15 * time.Second,
 	}
 	return retryWithBackoff(ctx, context, 20, backoff, f)
+}
+
+// parseBoolOption sets *dst from an adbc.OptionValueEnabled or
+// adbc.OptionValueDisabled option value.
+func parseBoolOption(key string, value string, dst *bool) error {
+	switch value {
+	case adbc.OptionValueEnabled:
+		*dst = true
+	case adbc.OptionValueDisabled:
+		*dst = false
+	default:
+		return adbc.Error{
+			Code: adbc.StatusInvalidArgument,
+			Msg:  fmt.Sprintf("[bq] invalid value for %s: %q (expected %s or %s)", key, value, adbc.OptionValueEnabled, adbc.OptionValueDisabled),
+		}
+	}
+	return nil
+}
+
+func validatePositiveIntOption(key string, value int64, maxVal int) (int, error) {
+	if value < 1 {
+		return 0, adbc.Error{
+			Code: adbc.StatusInvalidArgument,
+			Msg:  fmt.Sprintf("[bq] invalid value for %s: %d (must be >= 1)", key, value),
+		}
+	}
+	if value > int64(maxVal) {
+		return 0, adbc.Error{
+			Code: adbc.StatusInvalidArgument,
+			Msg:  fmt.Sprintf("[bq] invalid value for %s: %d (must be <= %d)", key, value, maxVal),
+		}
+	}
+	return int(value), nil
 }

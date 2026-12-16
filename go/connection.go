@@ -30,10 +30,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -42,42 +44,35 @@ import (
 	"github.com/adbc-drivers/driverbase-go/driverbase"
 	"github.com/apache/arrow-adbc/go/adbc"
 	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
 	"golang.org/x/oauth2"
-	"golang.org/x/oauth2/google/externalaccount"
-	bqv2 "google.golang.org/api/bigquery/v2"
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/impersonate"
 	"google.golang.org/api/iterator"
 	"google.golang.org/api/option"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
-	"resty.dev/v3"
 )
 
 type connectionImpl struct {
 	driverbase.ConnectionImplBase
 
-	authType              string
-	credentialsType       option.CredentialsType
-	credentials           string
-	clientID              string
-	clientSecret          string
-	refreshToken          string
-	accessToken           string
-	accessTokenEndpoint   string
-	accessTokenServerName string
-	quotaProject          string
-
-	// External-account (Workload Identity Federation) options.
-	externalAccountAudience         string
-	externalAccountImpersonationURL string
-	externalAccountRequestURL       string
-	externalAccountRequestData      string
+	authType        string
+	credentialsType option.CredentialsType
+	credentials     string
+	clientID        string
+	clientSecret    string
+	refreshToken    string
+	accessToken     string
+	quotaProject    string
 
 	impersonateTargetPrincipal string
 	impersonateDelegates       []string
 	impersonateScopes          []string
 	impersonateLifetime        time.Duration
+	impersonateSubject         string
 
 	// the default location to use for all BigQuery requests
 	location string
@@ -94,37 +89,38 @@ type connectionImpl struct {
 	resultRecordBufferSize int
 	prefetchConcurrency    int
 
+	queryDefaults queryDefaults
+
 	bulkIngestMethod      string
 	bulkIngestCompression string
 
-	getObjectsSkipTableMetadata bool
-	getObjectsDisableWildcards  bool
+	customUserAgent string
 
-	client *bigquery.Client
-	// clientStorageApiDisabled is a parallel client that does NOT have the
-	// Storage Read API enabled. Used when a statement requests
-	// OptionBoolUseStorageApiDisabledClient, since the Storage API returns
-	// nulls for pseudo-columns like _PARTITIONDATE/_PARTITIONTIME.
-	// Initialized lazily on first use.
-	clientStorageApiDisabled *bigquery.Client
-	// tablesService is a REST client used to call tables.list directly:
-	// bigquery.Client's table iterator does not return the table type, which
-	// GetObjects needs (see listTablesWithoutMetadata). Initialized lazily on
-	// first use.
-	tablesService *bqv2.Service
+	skipHiddenDatasets    bool
+	skipQueryResultTables bool
+
+	// tableMetadataLimit bounds the tables.get calls this connection makes at
+	// once; see tableMetadataConcurrency.
+	tableMetadataLimit *semaphore.Weighted
+
+	client             *bigquery.Client
+	storageAuthOptions []option.ClientOption
 }
 
 func (c *connectionImpl) GetCatalogs(ctx context.Context, catalogFilter *string) ([]string, error) {
-	matchCatalog, err := c.getObjectsFilter(catalogFilter)
+	catalogPattern, err := driverbase.PatternToRegexp(catalogFilter)
 	if err != nil {
 		return nil, err
+	}
+	if catalogPattern == nil {
+		catalogPattern = driverbase.AcceptAll
 	}
 
 	// Connections to BQ are scoped to a particular Project, which corresponds to catalog-level namespacing.
 	// TODO: Consider enumerating projects with ResourceManager API, but this may not be "idiomatic" usage.
 	project := c.client.Project()
 	res := make([]string, 0)
-	if matchCatalog(project) {
+	if catalogPattern.MatchString(project) {
 		res = append(res, project)
 	}
 
@@ -132,19 +128,17 @@ func (c *connectionImpl) GetCatalogs(ctx context.Context, catalogFilter *string)
 }
 
 func (c *connectionImpl) GetDBSchemasForCatalog(ctx context.Context, catalog string, schemaFilter *string) ([]string, error) {
-	if c.getObjectsDisableWildcards && schemaFilter != nil {
-		return c.getExactDBSchema(ctx, catalog, *schemaFilter)
-	}
-
-	matchSchema, err := c.getObjectsFilter(schemaFilter)
+	schemaPattern, err := driverbase.PatternToRegexp(schemaFilter)
 	if err != nil {
 		return nil, err
+	}
+	if schemaPattern == nil {
+		schemaPattern = driverbase.AcceptAll
 	}
 
 	it := c.client.Datasets(ctx)
 	it.ProjectID = catalog
-	it.ListHidden = true
-	it.PageInfo().MaxSize = datasetsListPageSize
+	it.ListHidden = !c.skipHiddenDatasets
 
 	res := make([]string, 0)
 	for {
@@ -153,9 +147,9 @@ func (c *connectionImpl) GetDBSchemasForCatalog(ctx context.Context, catalog str
 			break
 		}
 		if err != nil {
-			return nil, err
+			return nil, errToAdbcErr(adbc.StatusInternal, err, "list datasets in %s", catalog)
 		}
-		if matchSchema(ds.DatasetID) {
+		if schemaPattern.MatchString(ds.DatasetID) {
 			res = append(res, ds.DatasetID)
 		}
 	}
@@ -163,303 +157,238 @@ func (c *connectionImpl) GetDBSchemasForCatalog(ctx context.Context, catalog str
 	return res, nil
 }
 
-const datasetsListPageSize = 1000
-
-func (c *connectionImpl) getExactDBSchema(ctx context.Context, catalog string, schema string) ([]string, error) {
-	if _, err := c.client.DatasetInProject(catalog, schema).Metadata(ctx); err != nil {
-		return nil, errToAdbcErr(adbc.StatusIO, err, "get dataset %s.%s", catalog, schema)
-	}
-	return []string{schema}, nil
-}
-
-func (c *connectionImpl) getObjectsFilter(filter *string) (func(string) bool, error) {
-	if filter == nil {
-		return func(string) bool { return true }, nil
-	}
-	if c.getObjectsDisableWildcards {
-		name := *filter
-		return func(s string) bool { return s == name }, nil
-	}
-	pattern, err := driverbase.PatternToRegexp(filter)
+func (c *connectionImpl) GetTablesForDBSchema(ctx context.Context, catalog string, schema string, tableFilter *string, columnFilter *string, _ []string, includeColumns bool) ([]driverbase.TableInfo, error) {
+	tablePattern, err := driverbase.PatternToRegexp(tableFilter)
 	if err != nil {
 		return nil, err
 	}
-	return pattern.MatchString, nil
-}
-
-func (c *connectionImpl) GetTablesForDBSchema(ctx context.Context, catalog string, schema string, tableFilter *string, columnFilter *string, includeColumns bool) ([]driverbase.TableInfo, error) {
-	matchTable, err := c.getObjectsFilter(tableFilter)
-	if err != nil {
-		return nil, err
-	}
-
-	if !includeColumns && c.getObjectsSkipTableMetadata {
-		return c.listTablesWithoutMetadata(ctx, catalog, schema, matchTable)
+	if tablePattern == nil {
+		tablePattern = driverbase.AcceptAll
 	}
 
 	it := c.client.DatasetInProject(catalog, schema).Tables(ctx)
 
-	res := make([]driverbase.TableInfo, 0)
+	tables := make([]*bigquery.Table, 0)
 	for {
 		table, err := it.Next()
+		if apiErr, ok := errors.AsType[*googleapi.Error](err); ok && apiErr.Code == http.StatusNotFound {
+			// TOC/TOU - skip, don't error
+			return []driverbase.TableInfo{}, nil
+		}
 		if err == iterator.Done {
 			break
 		}
 		if err != nil {
-			return nil, err
+			return nil, errToAdbcErr(adbc.StatusInternal, err, "list tables in %s.%s", catalog, schema)
 		}
-		if !matchTable(table.TableID) {
+		if c.skipQueryResultTables && isQueryResultTable(schema, table.TableID) {
 			continue
 		}
+		if tablePattern.MatchString(table.TableID) {
+			tables = append(tables, table)
+		}
+	}
 
+	var columnPattern *regexp.Regexp
+	if includeColumns {
+		columnPattern, err = driverbase.PatternToRegexp(columnFilter)
+		if err != nil {
+			return nil, err
+		}
+		if columnPattern == nil {
+			columnPattern = driverbase.AcceptAll
+		}
+	}
+
+	return getTableInfos(ctx, c.tableMetadataLimit, catalog, schema, tables, func(ctx context.Context, table *bigquery.Table) (*driverbase.TableInfo, error) {
 		md, err := table.Metadata(ctx, bigquery.WithMetadataView(bigquery.BasicMetadataView))
 		if err != nil {
-			if apiErr, ok := errors.AsType[*googleapi.Error](err); ok && (apiErr.Code == http.StatusForbidden || apiErr.Code == http.StatusNotFound) {
-				// "User does not have permission to access results of another user's job"
-				// No sense in erroring the entire list operation; just treat it as nonexistent
-
-				// Similarly a 404 probably just means a TOC/TOU error and we can proceed
-				continue
+			if isInaccessibleTable(err) {
+				return nil, nil
 			}
 			return nil, errToAdbcErr(adbc.StatusInternal, err, "get table metadata for %s.%s.%s", catalog, schema, table.TableID)
 		}
-
-		var constraints []driverbase.ConstraintInfo
-		if md.TableConstraints != nil {
-			constraints = make([]driverbase.ConstraintInfo, 0)
-			if md.TableConstraints.PrimaryKey != nil {
-				constraints = append(constraints, driverbase.ConstraintInfo{
-					// BigQuery Primary Keys are unnamed
-					ConstraintType:        driverbase.PrimaryKey,
-					ConstraintColumnNames: driverbase.RequiredList(md.TableConstraints.PrimaryKey.Columns),
-				})
-			}
-
-			for _, fk := range md.TableConstraints.ForeignKeys {
-				var columnUsage []driverbase.ConstraintColumnUsage
-				columnNames := make([]string, len(fk.ColumnReferences))
-				if len(fk.ColumnReferences) > 0 {
-					columnUsage = make([]driverbase.ConstraintColumnUsage, len(fk.ColumnReferences))
-				}
-				for i, ref := range fk.ColumnReferences {
-					columnNames[i] = ref.ReferencingColumn
-					columnUsage[i] = driverbase.ConstraintColumnUsage{
-						ForeignKeyCatalog:  new(fk.ReferencedTable.ProjectID),
-						ForeignKeyDbSchema: new(fk.ReferencedTable.DatasetID),
-						ForeignKeyTable:    fk.ReferencedTable.TableID,
-						ForeignKeyColumn:   ref.ReferencedColumn,
-					}
-				}
-				constraints = append(constraints, driverbase.ConstraintInfo{
-					ConstraintName:        new(fk.Name),
-					ConstraintType:        driverbase.ForeignKey,
-					ConstraintColumnNames: columnNames,
-					ConstraintColumnUsage: columnUsage,
-				})
-			}
-		}
-
-		var columns []driverbase.ColumnInfo
-		if includeColumns {
-			matchColumn, err := c.getObjectsFilter(columnFilter)
-			if err != nil {
-				return nil, err
-			}
-
-			columns = make([]driverbase.ColumnInfo, 0)
-			for pos, fieldschema := range md.Schema {
-				if matchColumn(fieldschema.Name) {
-					xdbcIsNullable := "YES"
-					xdbcNullable := int16(1)
-					if fieldschema.Required {
-						xdbcIsNullable = "NO"
-						xdbcNullable = 0
-					}
-
-					xdbcColumnSize := fieldschema.MaxLength
-					if xdbcColumnSize == 0 {
-						xdbcColumnSize = fieldschema.Precision
-					}
-
-					var xdbcCharOctetLength int32
-					if fieldschema.Type == bigquery.BytesFieldType {
-						xdbcCharOctetLength = int32(fieldschema.MaxLength)
-					}
-
-					field, err := buildField(fieldschema, 0)
-					if err != nil {
-						return nil, err
-					}
-					xdbcDataType := driverbase.ToXdbcDataType(field.Type)
-
-					columns = append(columns, driverbase.ColumnInfo{
-						ColumnName:          fieldschema.Name,
-						OrdinalPosition:     new(int32(pos + 1)),
-						Remarks:             new(fieldschema.Description),
-						XdbcDataType:        new(int16(field.Type.ID())),
-						XdbcTypeName:        new(string(fieldschema.Type)),
-						XdbcNullable:        new(xdbcNullable),
-						XdbcSqlDataType:     new(int16(xdbcDataType)),
-						XdbcIsNullable:      new(xdbcIsNullable),
-						XdbcDecimalDigits:   new(int16(fieldschema.Scale)),
-						XdbcColumnSize:      new(int32(xdbcColumnSize)),
-						XdbcCharOctetLength: new(xdbcCharOctetLength),
-						XdbcScopeCatalog:    new(catalog),
-						XdbcScopeSchema:     new(schema),
-						XdbcScopeTable:      new(table.TableID),
-					})
-				}
-			}
-		}
-
-		res = append(res, driverbase.TableInfo{
-			TableName:        table.TableID,
-			TableType:        string(md.Type),
-			TableConstraints: constraints,
-			TableColumns:     columns,
-		})
-	}
-
-	return res, nil
-}
-
-const tablesListPageSize = 1000
-
-// listTablesWithoutMetadata returns the tables from the catalog.schema with only
-// the table names and table types, the rest of the metadata is returned empty
-//
-// Uses tables.list from the REST API directly because bigquery.Client's Tables iterator omits table type info.
-// The iterator returned from client.DatasetInProject(catalog, schema).Tables(ctx) only provides table/project/dataset IDs
-// https://github.com/googleapis/google-cloud-go/blob/bigquery/v1.85.0/bigquery/dataset.go#L677-L698
-// https://github.com/googleapis/google-cloud-go/blob/bigquery/v1.85.0/bigquery/table.go#L29-L39
-func (c *connectionImpl) listTablesWithoutMetadata(ctx context.Context, catalog string, schema string, matchTable func(string) bool) ([]driverbase.TableInfo, error) {
-	svc, err := c.getOrCreateTablesService(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	res := make([]driverbase.TableInfo, 0)
-	pageToken := ""
-	for {
-		call := svc.Tables.List(catalog, schema).
-			MaxResults(tablesListPageSize).
-			PageToken(pageToken).
-			Fields("nextPageToken", "tables(tableReference(tableId),type)").
-			Context(ctx)
-		page, err := doWithRetry(ctx, call.Do, defaultRetryReasons)
+		info, err := tableInfoFromMetadata(catalog, schema, table.TableID, md, columnPattern)
 		if err != nil {
 			return nil, err
 		}
-		for _, t := range page.Tables {
-			if t.TableReference == nil || !matchTable(t.TableReference.TableId) {
-				continue
-			}
-			res = append(res, driverbase.TableInfo{
-				TableName: t.TableReference.TableId,
-				TableType: t.Type,
+		return &info, nil
+	})
+}
+
+// tableInfoFromMetadata converts a table's metadata. columnPattern selects the
+// columns to include; nil includes none.
+func tableInfoFromMetadata(catalog string, schema string, tableID string, md *bigquery.TableMetadata, columnPattern *regexp.Regexp) (driverbase.TableInfo, error) {
+	var constraints []driverbase.ConstraintInfo
+	if md.TableConstraints != nil {
+		constraints = make([]driverbase.ConstraintInfo, 0)
+		if md.TableConstraints.PrimaryKey != nil {
+			constraints = append(constraints, driverbase.ConstraintInfo{
+				// BigQuery Primary Keys are unnamed
+				ConstraintType:        driverbase.PrimaryKey,
+				ConstraintColumnNames: driverbase.RequiredList(md.TableConstraints.PrimaryKey.Columns),
 			})
 		}
-		if page.NextPageToken == "" {
-			return res, nil
-		}
-		pageToken = page.NextPageToken
-	}
-}
 
-// oauthErrorResponse is the OAuth 2.0 error body an IdP returns on a
-// rejected token request.
-type oauthErrorResponse struct {
-	Error            string `json:"error"`
-	ErrorDescription string `json:"error_description"`
-}
-
-const (
-	idpMaxRetries     = 5
-	idpRetryWaitMin   = 500 * time.Millisecond
-	idpRetryWaitMax   = 8 * time.Second
-	idpRequestTimeout = 30 * time.Second
-)
-
-// idpHTTPClient is shared across all IdP token requests. Retries use resty's
-// default capped exponential backoff with jitter. SetAllowNonIdempotentRetry
-// is required because the token request is a POST (resty skips POST retries
-// by default), and re-requesting a token is safe.
-var idpHTTPClient = resty.New().
-	SetTimeout(idpRequestTimeout).
-	SetRetryCount(idpMaxRetries).
-	SetRetryWaitTime(idpRetryWaitMin).
-	SetRetryMaxWaitTime(idpRetryWaitMax).
-	SetAllowNonIdempotentRetry(true)
-
-// idpTokenSupplier implements externalaccount.SubjectTokenSupplier by POSTing
-// request_data to request_url and returning the access_token.
-type idpTokenSupplier struct {
-	requestURL  string
-	requestData string
-}
-
-// SubjectToken is invoked by the externalaccount token source to fetch the
-// IdP subject token.
-// See https://pkg.go.dev/golang.org/x/oauth2/google/externalaccount#SubjectTokenSupplier
-func (s *idpTokenSupplier) SubjectToken(ctx context.Context, _ externalaccount.SupplierOptions) (string, error) {
-	resp, err := idpHTTPClient.R().
-		SetContext(ctx).
-		SetHeader("Accept", "application/json").
-		SetHeader("Content-Type", "application/x-www-form-urlencoded").
-		SetBody(s.requestData).
-		Post(s.requestURL)
-	if err != nil {
-		return "", adbc.Error{
-			Code: adbc.StatusIO,
-			Msg:  fmt.Sprintf("network error communicating with identity provider: %v", err),
-		}
-	}
-	body := resp.Bytes()
-
-	if resp.StatusCode() == http.StatusTooManyRequests {
-		return "", adbc.Error{
-			Code: adbc.StatusIO,
-			Msg:  "identity provider is rate-limiting token requests (HTTP 429); reduce concurrency or raise the provider's token rate limit",
-		}
-	}
-	if !resp.IsSuccess() {
-		// Prefer the standard OAuth 2.0 error body; fall back to a truncated raw body.
-		var oauthErr oauthErrorResponse
-		if json.Unmarshal(body, &oauthErr) == nil && oauthErr.Error != "" {
-			desc := oauthErr.ErrorDescription
-			if desc == "" {
-				desc = "no description provided"
+		for _, fk := range md.TableConstraints.ForeignKeys {
+			var columnUsage []driverbase.ConstraintColumnUsage
+			columnNames := make([]string, len(fk.ColumnReferences))
+			if len(fk.ColumnReferences) > 0 {
+				columnUsage = make([]driverbase.ConstraintColumnUsage, len(fk.ColumnReferences))
 			}
-			return "", adbc.Error{
-				Code: adbc.StatusIO,
-				Msg:  fmt.Sprintf("identity provider rejected the token request (HTTP %d): %s - %s", resp.StatusCode(), oauthErr.Error, desc),
+			for i, ref := range fk.ColumnReferences {
+				columnNames[i] = ref.ReferencingColumn
+				columnUsage[i] = driverbase.ConstraintColumnUsage{
+					ForeignKeyCatalog:  new(fk.ReferencedTable.ProjectID),
+					ForeignKeyDbSchema: new(fk.ReferencedTable.DatasetID),
+					ForeignKeyTable:    fk.ReferencedTable.TableID,
+					ForeignKeyColumn:   ref.ReferencedColumn,
+				}
+			}
+			constraints = append(constraints, driverbase.ConstraintInfo{
+				ConstraintName:        new(fk.Name),
+				ConstraintType:        driverbase.ForeignKey,
+				ConstraintColumnNames: columnNames,
+				ConstraintColumnUsage: columnUsage,
+			})
+		}
+	}
+
+	var columns []driverbase.ColumnInfo
+	if columnPattern != nil {
+		columns = make([]driverbase.ColumnInfo, 0)
+		for pos, fieldschema := range md.Schema {
+			if columnPattern.MatchString(fieldschema.Name) {
+				xdbcIsNullable := "YES"
+				xdbcNullable := int16(1)
+				if fieldschema.Required {
+					xdbcIsNullable = "NO"
+					xdbcNullable = 0
+				}
+
+				xdbcColumnSize := fieldschema.MaxLength
+				if xdbcColumnSize == 0 {
+					xdbcColumnSize = fieldschema.Precision
+				}
+
+				var xdbcCharOctetLength int32
+				if fieldschema.Type == bigquery.BytesFieldType {
+					xdbcCharOctetLength = int32(fieldschema.MaxLength)
+				}
+
+				field, err := buildField(fieldschema, 0)
+				if err != nil {
+					return driverbase.TableInfo{}, err
+				}
+				xdbcDataType := driverbase.ToXdbcDataType(field.Type)
+
+				columns = append(columns, driverbase.ColumnInfo{
+					ColumnName:          fieldschema.Name,
+					OrdinalPosition:     new(int32(pos + 1)),
+					Remarks:             new(fieldschema.Description),
+					XdbcDataType:        new(int16(field.Type.ID())),
+					XdbcTypeName:        new(string(fieldschema.Type)),
+					XdbcNullable:        new(xdbcNullable),
+					XdbcSqlDataType:     new(int16(xdbcDataType)),
+					XdbcIsNullable:      new(xdbcIsNullable),
+					XdbcDecimalDigits:   new(int16(fieldschema.Scale)),
+					XdbcColumnSize:      new(int32(xdbcColumnSize)),
+					XdbcCharOctetLength: new(xdbcCharOctetLength),
+					XdbcScopeCatalog:    new(catalog),
+					XdbcScopeSchema:     new(schema),
+					XdbcScopeTable:      new(tableID),
+				})
 			}
 		}
-		// Cap the raw body so a large HTML error page doesn't flood the message.
-		raw := string(body)
-		if len(raw) > 256 {
-			raw = raw[:253] + "..."
-		}
-		return "", adbc.Error{
-			Code: adbc.StatusIO,
-			Msg:  fmt.Sprintf("identity provider token request failed (HTTP %d): %s", resp.StatusCode(), raw),
-		}
 	}
 
-	var tokenResponse bigQueryTokenResponse
-	if err := json.Unmarshal(body, &tokenResponse); err != nil {
-		return "", adbc.Error{
-			Code: adbc.StatusInvalidArgument,
-			Msg:  fmt.Sprintf("could not parse identity provider token response as JSON (%v); the token_endpoint request_url may be returning an HTML proxy or error page instead of a token", err),
+	return driverbase.TableInfo{
+		TableName:        tableID,
+		TableType:        canonicalTableType(string(md.Type)),
+		TableConstraints: constraints,
+		TableColumns:     columns,
+	}, nil
+}
+
+// tableMetadataConcurrency bounds the tables.get calls a connection makes at
+// once, across all the datasets GetObjects lists in parallel. That keeps the
+// request rate near tableMetadataConcurrency per call latency, under BigQuery's
+// per-user, per-method API limit; the client retries rate-limited calls.
+const tableMetadataConcurrency = 8
+
+// getTableInfos calls get for each table concurrently, since tables.list
+// returns neither a table's type nor its constraints or columns. limit, shared
+// by all of a connection's calls, bounds the get calls in flight. The result
+// keeps the order of tables and leaves out the tables for which get returns
+// nil.
+func getTableInfos(ctx context.Context, limit *semaphore.Weighted, catalog string, schema string, tables []*bigquery.Table, get func(context.Context, *bigquery.Table) (*driverbase.TableInfo, error)) ([]driverbase.TableInfo, error) {
+	infos := make([]*driverbase.TableInfo, len(tables))
+	g, gctx := errgroup.WithContext(ctx)
+	for i, table := range tables {
+		// Take the permit before starting a worker, so that a listing waiting
+		// for one parks only this goroutine, not a worker per table. Acquire
+		// fails once a call has failed or the caller has cancelled.
+		if err := limit.Acquire(gctx, 1); err != nil {
+			break
+		}
+		g.Go(func() error {
+			defer limit.Release(1)
+			info, err := get(gctx, table)
+			if err != nil {
+				return err
+			}
+			infos[i] = info
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	// The loop stops early when the caller cancels, even if no call reported
+	// it, so the remaining tables have no metadata.
+	if err := ctx.Err(); err != nil {
+		return nil, errToAdbcErr(adbc.StatusCancelled, err, "get table metadata for %s.%s", catalog, schema)
+	}
+	res := make([]driverbase.TableInfo, 0, len(tables))
+	for _, info := range infos {
+		if info != nil {
+			res = append(res, *info)
 		}
 	}
-	if tokenResponse.AccessToken == "" {
-		return "", adbc.Error{
-			Code: adbc.StatusInvalidArgument,
-			Msg:  "access_token missing from identity provider token response; check the token_endpoint request_url and request_data and that the provider issues an OIDC access token",
-		}
+	return res, nil
+}
+
+// queryResultDataset matches the names BigQuery gives the hidden datasets that
+// hold cached query results: an underscore and 40 hex digits.
+var queryResultDataset = regexp.MustCompile(`^_[0-9a-f]{40}$`)
+
+// isQueryResultTable reports whether a table holds cached query results:
+// BigQuery names those tables "anon…" and keeps them in datasets that
+// queryResultDataset matches. A table in any other dataset, including a user's
+// hidden dataset, is not a query result table.
+func isQueryResultTable(dataset string, table string) bool {
+	return queryResultDataset.MatchString(dataset) && strings.HasPrefix(table, "anon")
+}
+
+// isInaccessibleTable reports whether a tables.get error lets the listing skip
+// the table instead of failing: a 403 accessDenied, which BigQuery answers for
+// a table the caller may not read (such as "User does not have permission to
+// access results of another user's job"), or a 404 for a table deleted after
+// tables.list listed it. Any other error, including a 403 for an exceeded
+// quota, fails the listing rather than leaving out a readable table.
+func isInaccessibleTable(err error) bool {
+	apiErr, ok := errors.AsType[*googleapi.Error](err)
+	if !ok {
+		return false
 	}
-	return tokenResponse.AccessToken, nil
+	switch apiErr.Code {
+	case http.StatusNotFound:
+		return true
+	case http.StatusForbidden:
+		return len(apiErr.Errors) > 0 && apiErr.Errors[0].Reason == "accessDenied"
+	default:
+		return false
+	}
 }
 
 type bigQueryTokenResponse struct {
@@ -484,7 +413,14 @@ func (c *connectionImpl) GetCurrentDbSchema(ctx context.Context) (string, error)
 
 // SetCurrentCatalog implements driverbase.CurrentNamespacer.
 func (c *connectionImpl) SetCurrentCatalog(ctx context.Context, value string) error {
-	// TODO: is this really possible? we may have to recreate client
+	if value == "" || strings.TrimSpace(value) != value || value == bigquery.DetectProjectID {
+		return adbc.Error{
+			Code: adbc.StatusInvalidArgument,
+			Msg:  fmt.Sprintf("[bq] invalid catalog name %q", value),
+		}
+	}
+	// Update the default data catalog without recreating c.client so the
+	// connection preserves its original job/billing project and active handles.
 	c.catalog = value
 	return nil
 }
@@ -509,7 +445,7 @@ func (c *connectionImpl) ListTableTypes(ctx context.Context) ([]string, error) {
 		string(bigquery.RegularTable),
 		string(bigquery.ViewTable),
 		string(bigquery.ExternalTable),
-		string(bigquery.MaterializedView),
+		canonicalTableType(string(bigquery.MaterializedView)),
 		string(bigquery.Snapshot),
 	}, nil
 }
@@ -629,18 +565,11 @@ func (c *connectionImpl) Rollback(ctx context.Context) error {
 
 // Close closes this connection and releases any associated resources.
 func (c *connectionImpl) Close(ctx context.Context) error {
-	var firstErr error
-	if c.client != nil {
-		if err := c.client.Close(); err != nil {
-			firstErr = errToAdbcErr(adbc.StatusIO, err, "close client")
-		}
+	err := c.client.Close()
+	if err != nil {
+		return errToAdbcErr(adbc.StatusIO, err, "close client")
 	}
-	if c.clientStorageApiDisabled != nil {
-		if err := c.clientStorageApiDisabled.Close(); err != nil && firstErr == nil {
-			firstErr = errToAdbcErr(adbc.StatusIO, err, "close storage-api-disabled client")
-		}
-	}
-	return firstErr
+	return nil
 }
 
 // Metadata methods
@@ -752,6 +681,14 @@ func (c *connectionImpl) GetTableSchema(ctx context.Context, catalog *string, db
 	return c.getTableSchemaWithFilter(ctx, catalog, dbSchema, tableName, nil)
 }
 
+func (c *connectionImpl) ReadPartition(ctx context.Context, descriptor []byte) (array.RecordReader, error) {
+	streamName, err := decodePartitionDescriptor(descriptor)
+	if err != nil {
+		return nil, err
+	}
+	return readPartitionRecordReader(ctx, c.client, streamName, c.Alloc, c.resultRecordBufferSize)
+}
+
 // NewStatement initializes a new statement object tied to this connection
 func (c *connectionImpl) NewStatement(ctx context.Context) (adbc.StatementWithContext, error) {
 	return &statement{
@@ -762,47 +699,40 @@ func (c *connectionImpl) NewStatement(ctx context.Context) (adbc.StatementWithCo
 		prefetchConcurrency:    c.prefetchConcurrency,
 		ingest:                 driverbase.NewBulkIngestOptions(),
 		queryConfig: bigquery.QueryConfig{
-			DefaultProjectID: c.catalog,
-			DefaultDatasetID: c.dbSchema,
+			JobCreationMode:              c.queryDefaults.config.JobCreationMode,
+			QueryResultsFormat:           c.queryDefaults.config.QueryResultsFormat,
+			QueryResultsCompressionCodec: c.queryDefaults.config.QueryResultsCompressionCodec,
+			DefaultProjectID:             c.catalog,
+			DefaultDatasetID:             c.dbSchema,
 		},
 	}, nil
 }
 
 func (c *connectionImpl) GetOption(ctx context.Context, key string) (string, error) {
 	key = remapOption(key)
+	if handled, value, err := c.queryDefaults.getOption(key); handled {
+		return value, err
+	}
 	switch key {
 	case OptionAuthType:
 		return c.authType, nil
 	case OptionAuthCredentialsType:
 		return string(c.credentialsType), nil
-	case OptionAuthCredentials:
-		return c.credentials, nil
+	case OptionAuthCredentials, OptionAuthClientSecret, OptionAuthRefreshToken, OptionAuthAccessToken:
+		return "", adbc.Error{
+			Code: adbc.StatusNotFound,
+			Msg:  fmt.Sprintf("[bq] option '%s' is write-only", key),
+		}
 	case OptionAuthClientID:
 		return c.clientID, nil
-	case OptionAuthClientSecret:
-		return c.clientSecret, nil
-	case OptionAuthRefreshToken:
-		return c.refreshToken, nil
-	case OptionStringAuthAccessToken:
-		return c.accessToken, nil
-	case OptionStringAuthAccessTokenEndpoint:
-		return c.accessTokenEndpoint, nil
-	case OptionStringAuthAccessTokenServerName:
-		return c.accessTokenServerName, nil
-	case OptionStringAuthExternalAccountAudience:
-		return c.externalAccountAudience, nil
-	case OptionStringAuthExternalAccountImpersonationURL:
-		return c.externalAccountImpersonationURL, nil
-	case OptionStringAuthExternalAccountRequestURL:
-		return c.externalAccountRequestURL, nil
-	case OptionStringAuthExternalAccountRequestData:
-		return c.externalAccountRequestData, nil
 	case OptionAuthQuotaProject:
 		return c.quotaProject, nil
 	case OptionProjectID:
 		return c.catalog, nil
 	case OptionDatasetID:
 		return c.dbSchema, nil
+	case OptionImpersonateSubject:
+		return c.impersonateSubject, nil
 	case OptionImpersonateLifetime:
 		if c.impersonateLifetime == 0 {
 			// If no lifetime is set but impersonation is enabled, return the default
@@ -822,16 +752,12 @@ func (c *connectionImpl) GetOption(ctx context.Context, key string) (string, err
 			return OptionValueCompressionNone, nil
 		}
 		return c.bulkIngestCompression, nil
-	case OptionGetObjectsSkipTableMetadata:
-		if c.getObjectsSkipTableMetadata {
-			return adbc.OptionValueEnabled, nil
-		}
-		return adbc.OptionValueDisabled, nil
-	case OptionGetObjectsDisableWildcards:
-		if c.getObjectsDisableWildcards {
-			return adbc.OptionValueEnabled, nil
-		}
-		return adbc.OptionValueDisabled, nil
+	case OptionCustomUserAgent:
+		return c.customUserAgent, nil
+	case OptionSkipHiddenDatasets:
+		return strconv.FormatBool(c.skipHiddenDatasets), nil
+	case OptionSkipQueryResultTables:
+		return strconv.FormatBool(c.skipQueryResultTables), nil
 	default:
 		return c.ConnectionImplBase.GetOption(ctx, key)
 	}
@@ -839,6 +765,9 @@ func (c *connectionImpl) GetOption(ctx context.Context, key string) (string, err
 
 func (c *connectionImpl) SetOption(ctx context.Context, key string, value string) error {
 	key = remapOption(key)
+	if handled, err := c.queryDefaults.setOption(key, value); handled {
+		return err
+	}
 	switch key {
 	case OptionAuthType:
 		value = remapOption(value)
@@ -868,24 +797,14 @@ func (c *connectionImpl) SetOption(ctx context.Context, key string, value string
 		c.clientSecret = value
 	case OptionAuthRefreshToken:
 		c.refreshToken = value
-	case OptionStringAuthAccessToken:
+	case OptionAuthAccessToken:
 		c.accessToken = value
-	case OptionStringAuthAccessTokenEndpoint:
-		c.accessTokenEndpoint = value
-	case OptionStringAuthAccessTokenServerName:
-		c.accessTokenServerName = value
-	case OptionStringAuthExternalAccountAudience:
-		c.externalAccountAudience = value
-	case OptionStringAuthExternalAccountImpersonationURL:
-		c.externalAccountImpersonationURL = value
-	case OptionStringAuthExternalAccountRequestURL:
-		c.externalAccountRequestURL = value
-	case OptionStringAuthExternalAccountRequestData:
-		c.externalAccountRequestData = value
 	case OptionAuthQuotaProject:
 		c.quotaProject = value
 	case OptionImpersonateTargetPrincipal:
 		c.impersonateTargetPrincipal = value
+	case OptionImpersonateSubject:
+		c.impersonateSubject = value
 	case OptionImpersonateDelegates:
 		// Guard against strings.Split("", ",") yielding [""], which would look
 		// like one empty delegate/scope rather than none.
@@ -924,30 +843,21 @@ func (c *connectionImpl) SetOption(ctx context.Context, key string, value string
 			}
 		}
 		c.bulkIngestCompression = value
-	case OptionGetObjectsSkipTableMetadata:
-		switch value {
-		case adbc.OptionValueEnabled:
-			c.getObjectsSkipTableMetadata = true
-		case adbc.OptionValueDisabled:
-			c.getObjectsSkipTableMetadata = false
-		default:
+	case OptionCustomUserAgent:
+		c.customUserAgent = value
+	case OptionSkipHiddenDatasets:
+		return parseBoolOption(key, value, &c.skipHiddenDatasets)
+	case OptionSkipQueryResultTables:
+		return parseBoolOption(key, value, &c.skipQueryResultTables)
+	case OptionQueryResultBufferSize, OptionQueryPrefetchConcurrency:
+		n, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
 			return adbc.Error{
 				Code: adbc.StatusInvalidArgument,
-				Msg:  fmt.Sprintf("[bq] invalid %s value: %q (expected %q or %q)", key, value, adbc.OptionValueEnabled, adbc.OptionValueDisabled),
+				Msg:  fmt.Sprintf("[bq] could not parse '%s' as int for option '%s'", value, key),
 			}
 		}
-	case OptionGetObjectsDisableWildcards:
-		switch value {
-		case adbc.OptionValueEnabled:
-			c.getObjectsDisableWildcards = true
-		case adbc.OptionValueDisabled:
-			c.getObjectsDisableWildcards = false
-		default:
-			return adbc.Error{
-				Code: adbc.StatusInvalidArgument,
-				Msg:  fmt.Sprintf("[bq] invalid %s value: %q (expected %q or %q)", key, value, adbc.OptionValueEnabled, adbc.OptionValueDisabled),
-			}
-		}
+		return c.SetOptionInt(ctx, key, n)
 	default:
 		return c.ConnectionImplBase.SetOption(ctx, key, value)
 	}
@@ -970,200 +880,22 @@ func (c *connectionImpl) SetOptionInt(ctx context.Context, key string, value int
 	key = remapOption(key)
 	switch key {
 	case OptionQueryResultBufferSize:
-		c.resultRecordBufferSize = int(value)
+		v, err := validatePositiveIntOption(key, value, maxQueryResultBufferSize)
+		if err != nil {
+			return err
+		}
+		c.resultRecordBufferSize = v
 		return nil
 	case OptionQueryPrefetchConcurrency:
-		c.prefetchConcurrency = int(value)
+		v, err := validatePositiveIntOption(key, value, math.MaxInt)
+		if err != nil {
+			return err
+		}
+		c.prefetchConcurrency = v
 		return nil
 	default:
 		return c.ConnectionImplBase.SetOptionInt(ctx, key, value)
 	}
-}
-
-// authOptions builds the slice of google.golang.org/api/option client
-// options reflecting the connection's configured auth type and
-// impersonation/quota settings. Exposed so auxiliary clients (secondary
-// BigQuery client without Storage Read API, Dataproc, GCS, …) can be
-// created with the same credentials.
-func (c *connectionImpl) authOptions(ctx context.Context) ([]option.ClientOption, error) {
-	authOptions := []option.ClientOption{}
-
-	switch c.authType {
-	case OptionValueAuthTypeJSONCredentialFile:
-		credType := c.credentialsType
-		if credType == "" {
-			detected, err := detectCredentialTypeFromFile(c.credentials)
-			if err != nil {
-				return nil, adbc.Error{
-					Code: adbc.StatusInvalidArgument,
-					Msg:  fmt.Sprintf("[bq] failed to detect credential type from file %q: %s", c.credentials, err.Error()),
-				}
-			}
-			credType = detected
-		}
-		c.credentialsType = credType
-		c.Logger.Debug("Using JSON credential file", "file", c.credentials, "credentialType", string(credType))
-		authOptions = append(authOptions, option.WithAuthCredentialsFile(credType, c.credentials))
-	case OptionValueAuthTypeJSONCredentialString:
-		credType := c.credentialsType
-		if credType == "" {
-			detected, err := detectCredentialTypeFromJSON([]byte(c.credentials))
-			if err != nil {
-				return nil, adbc.Error{
-					Code: adbc.StatusInvalidArgument,
-					Msg:  fmt.Sprintf("[bq] failed to detect credential type from JSON: %s", err.Error()),
-				}
-			}
-			credType = detected
-		}
-		c.credentialsType = credType
-		c.Logger.Debug("Using JSON credential string", "credentialType", string(credType))
-		authOptions = append(authOptions, option.WithAuthCredentialsJSON(credType, []byte(c.credentials)))
-	case OptionValueAuthTypeUserAuthentication:
-		if c.clientID == "" {
-			return nil, adbc.Error{
-				Code: adbc.StatusInvalidArgument,
-				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionAuthClientID),
-			}
-		}
-		if c.clientSecret == "" {
-			return nil, adbc.Error{
-				Code: adbc.StatusInvalidArgument,
-				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionAuthClientSecret),
-			}
-		}
-		if c.refreshToken == "" {
-			return nil, adbc.Error{
-				Code: adbc.StatusInvalidArgument,
-				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionAuthRefreshToken),
-			}
-		}
-		c.Logger.Debug("Using user OAuth authentication")
-		if c.accessTokenEndpoint == "" {
-			c.accessTokenEndpoint = AccessTokenEndpoint
-		}
-		if c.accessTokenServerName == "" {
-			c.accessTokenServerName = AccessTokenServerName
-		}
-		authOptions = append(authOptions, option.WithTokenSource(c))
-	case OptionValueAuthTypeTemporaryAccessToken:
-		if c.accessToken == "" {
-			return nil, adbc.Error{
-				Code: adbc.StatusInvalidArgument,
-				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionStringAuthAccessToken),
-			}
-		}
-		c.Logger.Debug("Using temporary access token authentication")
-		authOptions = append(authOptions, option.WithTokenSource(
-			oauth2.StaticTokenSource(&oauth2.Token{
-				AccessToken: c.accessToken,
-				TokenType:   "Bearer",
-			}),
-		))
-	case OptionValueAuthTypeExternalAccount:
-		if c.externalAccountAudience == "" {
-			return nil, adbc.Error{Code: adbc.StatusInvalidArgument, Msg: fmt.Sprintf("[bq] `%s` parameter is empty", OptionStringAuthExternalAccountAudience)}
-		}
-		if c.externalAccountRequestURL == "" {
-			return nil, adbc.Error{Code: adbc.StatusInvalidArgument, Msg: fmt.Sprintf("[bq] `%s` parameter is empty", OptionStringAuthExternalAccountRequestURL)}
-		}
-		if c.externalAccountRequestData == "" {
-			return nil, adbc.Error{Code: adbc.StatusInvalidArgument, Msg: fmt.Sprintf("[bq] `%s` parameter is empty", OptionStringAuthExternalAccountRequestData)}
-		}
-		cfg := externalaccount.Config{
-			Audience:                       c.externalAccountAudience,
-			SubjectTokenType:               DefaultSubjectTokenType,
-			TokenURL:                       DefaultSTSTokenURL,
-			ServiceAccountImpersonationURL: c.externalAccountImpersonationURL,
-			Scopes:                         c.impersonateScopes,
-			SubjectTokenSupplier: &idpTokenSupplier{
-				requestURL:  c.externalAccountRequestURL,
-				requestData: c.externalAccountRequestData,
-			},
-		}
-		ts, err := externalaccount.NewTokenSource(ctx, cfg)
-		if err != nil {
-			return nil, adbc.Error{
-				Code: adbc.StatusInvalidArgument,
-				Msg:  fmt.Sprintf("[bq] failed to create external-account token source: %s", err.Error()),
-			}
-		}
-		c.Logger.Debug("Using external-account (WIF) authentication")
-		authOptions = append(authOptions, option.WithTokenSource(ts))
-	case OptionValueAuthTypeAppDefaultCredentials, OptionValueAuthTypeDefault, "":
-		c.Logger.Debug("Using Application Default Credentials (ADC)", "authType", c.authType)
-		// Use Application Default Credentials (default behavior)
-		// No additional options needed - ADC is used by default
-	case OptionValueAuthTypeAnonymous:
-		c.Logger.Debug("Using anonymous authentication")
-		authOptions = append(authOptions, option.WithoutAuthentication())
-	default:
-		return nil, adbc.Error{
-			Code: adbc.StatusInvalidArgument,
-			Msg:  fmt.Sprintf("[bq] unknown auth type: %s", c.authType),
-		}
-	}
-
-	if c.quotaProject != "" {
-		authOptions = append(authOptions, option.WithQuotaProject(c.quotaProject))
-	}
-
-	if c.hasImpersonationOptions() {
-		if c.impersonateTargetPrincipal == "" {
-			return nil, adbc.Error{
-				Code: adbc.StatusInvalidArgument,
-				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty for impersonation", OptionImpersonateTargetPrincipal),
-			}
-		}
-
-		var lifetime time.Duration
-		if c.impersonateLifetime != 0 {
-			lifetime = c.impersonateLifetime
-		} else {
-			lifetime = 3600 * time.Second
-		}
-
-		impCfg := impersonate.CredentialsConfig{
-			TargetPrincipal: c.impersonateTargetPrincipal,
-			Delegates:       c.impersonateDelegates,
-			Scopes:          c.impersonateScopes,
-			Lifetime:        lifetime,
-		}
-		// the configured auth is the source identity; without it the SDK falls back to ADC
-		tokenSource, err := impersonate.CredentialsTokenSource(ctx, impCfg, authOptions...)
-		if err != nil {
-			return nil, adbc.Error{
-				Code: adbc.StatusInvalidArgument,
-				Msg:  fmt.Sprintf("[bq] failed to create impersonated token source: %s", err.Error()),
-			}
-		}
-		authOptions = []option.ClientOption{option.WithTokenSource(tokenSource)}
-	}
-
-	// Apply the requested scopes as base OAuth scopes, mirroring the legacy
-	// arrow-adbc driver. dbt-auth always sends the default scopes (bigquery,
-	// cloud-platform, drive, userinfo.email) via the impersonate.scopes option;
-	// they are the base auth scopes for every connection, not an impersonation
-	// trigger. Without this, non-impersonation connections would silently drop
-	// them (e.g. breaking Drive-backed external tables).
-	// FIXME: separate base scopes from impersonate scopes
-	if len(c.impersonateScopes) != 0 {
-		authOptions = append(authOptions, option.WithScopes(c.impersonateScopes...))
-	}
-
-	return authOptions, nil
-}
-
-// withBigQueryRESTEndpoint overwrites the BigQuery SDK's own default
-// endpoint with a custom one, appending the REST API's base path so the
-// override still routes somewhere real.
-//
-// Safety: assumes endpoint was set via databaseImpl.SetOption, which
-// validates it parses as an http(s) URL. Not safe for arbitrary/unsanitized
-// endpoint values.
-func withBigQueryRESTEndpoint(endpoint string) option.ClientOption {
-	joined, _ := url.JoinPath(endpoint, "bigquery/v2/")
-	return option.WithEndpoint(joined)
 }
 
 func (c *connectionImpl) newClient(ctx context.Context) error {
@@ -1174,15 +906,179 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 		}
 	}
 
-	authOptions, err := c.authOptions(ctx)
-	if err != nil {
-		return err
+	authOptions := []option.ClientOption{}
+
+	if c.accessToken != "" && c.authType != OptionValueAuthTypeAccessToken {
+		return adbc.Error{
+			Code: adbc.StatusInvalidArgument,
+			Msg:  fmt.Sprintf("[bq] `%s` requires `%s=%s`", OptionAuthAccessToken, OptionAuthType, OptionValueAuthTypeAccessToken),
+		}
 	}
 
-	bigQueryAuthOptions := authOptions
-	if c.endpoint != "" {
-		bigQueryAuthOptions = append(bigQueryAuthOptions, withBigQueryRESTEndpoint(c.endpoint))
+	// First, establish base authentication
+	switch c.authType {
+	case OptionValueAuthTypeJSONCredentialFile:
+		if strings.TrimSpace(c.credentials) == "" {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionAuthCredentials),
+			}
+		}
+		if strings.HasPrefix(strings.TrimSpace(c.credentials), "{") {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  "[bq] credential file path appears to be inline JSON; use json_credential_string auth type",
+			}
+		}
+		if strings.ContainsAny(c.credentials, "\r\n") {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  "[bq] credential file path must be a single-line file path",
+			}
+		}
+		data, err := readCredentialFile(c.credentials)
+		if err != nil {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] failed to read credential file: %s", err.Error()),
+			}
+		}
+		detected, err := detectCredentialTypeFromJSON(data)
+		if err != nil {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] failed to detect credential type from file %q: %s", c.credentials, err.Error()),
+			}
+		}
+		credType := c.credentialsType
+		if credType != "" && detected != credType {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] credential file %q has type %q, expected %q", c.credentials, detected, credType),
+			}
+		}
+		if credType == "" {
+			credType = detected
+		}
+		c.credentialsType = credType
+		c.Logger.Debug("Using JSON credential file", "file", c.credentials, "credentialType", string(credType))
+		authOptions = append(authOptions, option.WithAuthCredentialsJSON(credType, data))
+	case OptionValueAuthTypeJSONCredentialString:
+		if strings.TrimSpace(c.credentials) == "" {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionAuthCredentials),
+			}
+		}
+		detected, err := detectCredentialTypeFromJSON([]byte(c.credentials))
+		if err != nil {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] failed to detect credential type from JSON: %s", err.Error()),
+			}
+		}
+		credType := c.credentialsType
+		if credType != "" && detected != credType {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] credential JSON has type %q, expected %q", detected, credType),
+			}
+		}
+		if credType == "" {
+			credType = detected
+		}
+		c.credentialsType = credType
+		c.Logger.Debug("Using JSON credential string", "credentialType", string(credType))
+		authOptions = append(authOptions, option.WithAuthCredentialsJSON(credType, []byte(c.credentials)))
+	case OptionValueAuthTypeUserAuthentication:
+		if c.clientID == "" {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionAuthClientID),
+			}
+		}
+		if c.clientSecret == "" {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionAuthClientSecret),
+			}
+		}
+		if c.refreshToken == "" {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionAuthRefreshToken),
+			}
+		}
+		c.Logger.Debug("Using user OAuth authentication")
+		authOptions = append(authOptions, option.WithTokenSource(c))
+	case OptionValueAuthTypeAccessToken:
+		if c.accessToken == "" {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionAuthAccessToken),
+			}
+		}
+		// Impersonation below replaces the base credential with ADC, which would drop this token.
+		if c.hasImpersonationOptions() {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] `%s` cannot be combined with impersonation", OptionAuthAccessToken),
+			}
+		}
+		c.Logger.Debug("Using a static OAuth access token")
+		authOptions = append(authOptions, option.WithTokenSource(oauth2.StaticTokenSource(&oauth2.Token{AccessToken: c.accessToken})))
+	case OptionValueAuthTypeAppDefaultCredentials, OptionValueAuthTypeDefault, "":
+		c.Logger.Debug("Using Application Default Credentials (ADC)", "authType", c.authType)
+		// Use Application Default Credentials (default behavior)
+		// No additional options needed - ADC is used by default
+	case OptionValueAuthTypeAnonymous:
+		if c.hasImpersonationOptions() {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  "[bq] service account impersonation cannot be used with anonymous authentication",
+			}
+		}
+		c.Logger.Debug("Using anonymous authentication")
+		authOptions = append(authOptions, option.WithoutAuthentication())
+	default:
+		return adbc.Error{
+			Code: adbc.StatusInvalidArgument,
+			Msg:  fmt.Sprintf("[bq] unknown auth type: %s", c.authType),
+		}
 	}
+
+	// Then, apply impersonation if configured (as a credential transformation layer)
+	if c.hasImpersonationOptions() {
+		if c.impersonateTargetPrincipal == "" {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty for impersonation", OptionImpersonateTargetPrincipal),
+			}
+		}
+
+		impCfg := c.impersonationConfig()
+		impOpts := c.impersonationAuthOptions(authOptions)
+		tokenSource, err := impersonate.CredentialsTokenSource(ctx, impCfg, impOpts...)
+		if err != nil {
+			return errToAdbcErr(adbc.StatusInvalidArgument, err, "create impersonated token source")
+		}
+		// Replace any existing token source with the impersonated one
+		authOptions = []option.ClientOption{option.WithTokenSource(tokenSource)}
+	}
+
+	// Set quota project id after impersonation so it applies to BigQuery and Storage clients alike
+	if c.quotaProject != "" {
+		authOptions = append(authOptions, option.WithQuotaProject(c.quotaProject))
+	}
+
+	// Add custom endpoint if specified for BigQuery API client
+	bigQueryAuthOptions := slices.Clone(authOptions)
+	if c.endpoint != "" {
+		bigQueryAuthOptions = append(bigQueryAuthOptions, option.WithEndpoint(c.endpoint))
+	}
+
+	driverUserAgent := stringToCustomUserAgent(c.customUserAgent)
+	bigQueryAuthOptions = append(bigQueryAuthOptions, option.WithUserAgent(driverUserAgent))
 
 	client, err := bigquery.NewClient(ctx, c.catalog, bigQueryAuthOptions...)
 	if err != nil {
@@ -1194,7 +1090,8 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 	}
 
 	// Use original authOptions without custom endpoint for Storage Read API
-	storageAuthOptions := authOptions
+	storageAuthOptions := slices.Clone(authOptions)
+	storageAuthOptions = append(storageAuthOptions, option.WithUserAgent(driverUserAgent))
 	if c.storageEndpoint != "" {
 		storageAuthOptions = append(storageAuthOptions, option.WithEndpoint(c.storageEndpoint))
 		// assume insecure since the purpose of this is to use the emulator, which does not use TLS
@@ -1202,81 +1099,44 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 	}
 	err = client.EnableStorageReadClient(ctx, storageAuthOptions...)
 	if err != nil {
+		_ = client.Close()
 		return errToAdbcErr(adbc.StatusIO, err, "enable storage read client")
 	}
 
 	c.client = client
+	c.storageAuthOptions = storageAuthOptions
+	c.catalog = client.Project()
 	return nil
 }
 
-// table returns a Table handle for the (project, dataset, table) triple,
-// bound to this connection's BigQuery client.
-//
-// Tables must be obtained through the client: bigquery.Table carries an
-// unexported client reference that methods like Metadata and LoaderFrom
-// dereference. A bare &bigquery.Table{...} literal leaves it nil and those
-// methods panic with a nil pointer dereference.
-func (c *connectionImpl) table(project, dataset, table string) *bigquery.Table {
-	return c.client.DatasetInProject(project, dataset).Table(table)
+func (c *connectionImpl) getStorageAuthOptions() []option.ClientOption {
+	return slices.Clone(c.storageAuthOptions)
 }
 
-// datasetInProject returns a Dataset handle bound to this connection's client.
-func (c *connectionImpl) datasetInProject(projectID, datasetID string) *bigquery.Dataset {
-	return c.client.DatasetInProject(projectID, datasetID)
-}
-
-// getOrCreateStorageApiDisabledClient lazily constructs (and caches) a
-// BigQuery client that has NOT had its Storage Read API enabled. Required by
-// queries that select pseudo-columns like _PARTITIONDATE/_PARTITIONTIME,
-// which return null over the Storage Read API.
-func (c *connectionImpl) getOrCreateStorageApiDisabledClient(ctx context.Context) (*bigquery.Client, error) {
-	if c.clientStorageApiDisabled != nil {
-		return c.clientStorageApiDisabled, nil
+func (c *connectionImpl) impersonationAuthOptions(baseOpts []option.ClientOption) []option.ClientOption {
+	impOpts := slices.Clone(baseOpts)
+	if c.quotaProject != "" {
+		impOpts = append(impOpts, option.WithQuotaProject(c.quotaProject))
 	}
-	authOptions, err := c.authOptions(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if c.endpoint != "" {
-		authOptions = append(authOptions, withBigQueryRESTEndpoint(c.endpoint))
-	}
-	client, err := bigquery.NewClient(ctx, c.catalog, authOptions...)
-	if err != nil {
-		return nil, errToAdbcErr(adbc.StatusIO, err, "create non-storage-api client")
-	}
-	if c.location != "" {
-		client.Location = c.location
-	}
-	c.clientStorageApiDisabled = client
-	return client, nil
-}
-
-// getOrCreateTablesService lazily constructs (and caches) a REST BigQuery
-// service with the same credentials and endpoint as the connection's client.
-func (c *connectionImpl) getOrCreateTablesService(ctx context.Context) (*bqv2.Service, error) {
-	if c.tablesService != nil {
-		return c.tablesService, nil
-	}
-	authOptions, err := c.authOptions(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if c.endpoint != "" {
-		authOptions = append(authOptions, withBigQueryRESTEndpoint(c.endpoint))
-	}
-	svc, err := bqv2.NewService(ctx, authOptions...)
-	if err != nil {
-		return nil, errToAdbcErr(adbc.StatusIO, err, "create tables service")
-	}
-	c.tablesService = svc
-	return svc, nil
+	return impOpts
 }
 
 func (c *connectionImpl) hasImpersonationOptions() bool {
-	// Mirror the legacy arrow-adbc driver fork
-	// FIXME: separate base scopes from impersonate scopes, then fix this divergence from the upstream
 	return c.impersonateTargetPrincipal != "" ||
-		len(c.impersonateDelegates) > 0
+		len(c.impersonateDelegates) > 0 ||
+		len(c.impersonateScopes) > 0 ||
+		c.impersonateSubject != ""
+}
+
+func (c *connectionImpl) impersonationConfig() impersonate.CredentialsConfig {
+	return impersonate.CredentialsConfig{
+		TargetPrincipal: c.impersonateTargetPrincipal,
+		Delegates:       c.impersonateDelegates,
+		Scopes:          c.impersonateScopes,
+		// Unset (0) lets the impersonate package refresh 1h tokens; any explicit lifetime yields a static token
+		Lifetime: c.impersonateLifetime,
+		Subject:  c.impersonateSubject,
+	}
 }
 
 var (
@@ -1330,6 +1190,38 @@ func encodeJson[S ~[]E | ~map[string]E, E any](v S) string {
 	return ret
 }
 
+var legacyKeysMap = map[string]string{
+	"BIGQUERY:name":                                               "Name",
+	"BIGQUERY:location":                                           "Location",
+	"BIGQUERY:description":                                        "Description",
+	"BIGQUERY:materialized_view:enable_refresh":                   "MaterializedView.EnableRefresh",
+	"BIGQUERY:materialized_view:last_refresh_time":                "MaterializedView.LastRefreshTime",
+	"BIGQUERY:materialized_view:query":                            "MaterializedView.Query",
+	"BIGQUERY:materialized_view:refresh_interval":                 "MaterializedView.RefreshInterval",
+	"BIGQUERY:materialized_view:allow_non_incremental_definition": "MaterializedView.AllowNonIncrementalDefinition",
+	"BIGQUERY:materialized_view:max_staleness":                    "MaterializedView.MaxStaleness",
+	"BIGQUERY:time_partitioning:type":                             "TimePartitioning.Type",
+	"BIGQUERY:time_partitioning:expiration":                       "TimePartitioning.Expiration",
+	"BIGQUERY:time_partitioning:field":                            "TimePartitioning.Field",
+	"BIGQUERY:range_partitioning:field":                           "RangePartitioning.Field",
+	"BIGQUERY:range_partitioning:range:start":                     "RangePartitioning.Range.Start",
+	"BIGQUERY:range_partitioning:range:end":                       "RangePartitioning.Range.End",
+	"BIGQUERY:range_partitioning:range:interval":                  "RangePartitioning.Range.Interval",
+	"BIGQUERY:full_id":                                            "FullID",
+	"BIGQUERY:type":                                               "Type",
+	"BIGQUERY:creation_time":                                      "CreationTime",
+	"BIGQUERY:last_modified_time":                                 "LastModifiedTime",
+	"BIGQUERY:num_bytes":                                          "NumBytes",
+	"BIGQUERY:num_long_term_bytes":                                "NumLongTermBytes",
+	"BIGQUERY:num_rows":                                           "NumRows",
+	"BIGQUERY:snapshot_definition:base_table_reference":           "SnapshotDefinition.BaseTableReference",
+	"BIGQUERY:snapshot_definition:snapshot_time":                  "SnapshotDefinition.SnapshotTime",
+	"BIGQUERY:clone_definition:base_table_reference":              "CloneDefinition.BaseTableReference",
+	"BIGQUERY:clone_definition:clone_time":                        "CloneDefinition.CloneTime",
+	"BIGQUERY:etag":                                               "ETag",
+	"BIGQUERY:default_collation":                                  "DefaultCollation",
+}
+
 func (c *connectionImpl) getTableSchemaWithFilter(ctx context.Context, catalog *string, dbSchema *string, tableName string, columnName *string) (*arrow.Schema, error) {
 	if catalog == nil {
 		catalog = &c.catalog
@@ -1345,103 +1237,110 @@ func (c *connectionImpl) getTableSchemaWithFilter(ctx context.Context, catalog *
 	}
 
 	metadata := make(map[string]string)
-	metadata["Name"] = md.Name
-	metadata["Location"] = md.Location
-	metadata["Description"] = md.Description
+	metadata["BIGQUERY:name"] = md.Name
+	metadata["BIGQUERY:location"] = md.Location
+	metadata["BIGQUERY:description"] = md.Description
 	// md.Schema: the table Schema is defined at the bottom using md.Schema
 	if md.MaterializedView != nil {
-		metadata["MaterializedView.EnableRefresh"] = strconv.FormatBool(md.MaterializedView.EnableRefresh)
-		metadata["MaterializedView.LastRefreshTime"] = md.MaterializedView.LastRefreshTime.Format(time.RFC3339Nano)
-		metadata["MaterializedView.Query"] = md.MaterializedView.Query
-		metadata["MaterializedView.RefreshInterval"] = md.MaterializedView.RefreshInterval.String()
-		metadata["MaterializedView.AllowNonIncrementalDefinition"] = strconv.FormatBool(md.MaterializedView.AllowNonIncrementalDefinition)
+		metadata["BIGQUERY:materialized_view:enable_refresh"] = strconv.FormatBool(md.MaterializedView.EnableRefresh)
+		metadata["BIGQUERY:materialized_view:last_refresh_time"] = md.MaterializedView.LastRefreshTime.Format(time.RFC3339Nano)
+		metadata["BIGQUERY:materialized_view:query"] = md.MaterializedView.Query
+		metadata["BIGQUERY:materialized_view:refresh_interval"] = md.MaterializedView.RefreshInterval.String()
+		metadata["BIGQUERY:materialized_view:allow_non_incremental_definition"] = strconv.FormatBool(md.MaterializedView.AllowNonIncrementalDefinition)
 		if md.MaxStaleness != nil {
-			metadata["MaterializedView.MaxStaleness"] = md.MaxStaleness.String()
+			metadata["BIGQUERY:materialized_view:max_staleness"] = md.MaxStaleness.String()
 		}
 	}
-	metadata["ViewQuery"] = md.ViewQuery
-	metadata["UseLegacySQL"] = strconv.FormatBool(md.UseLegacySQL)
-	metadata["UseStandardSQL"] = strconv.FormatBool(md.UseStandardSQL)
+	metadata["BIGQUERY:view_query"] = md.ViewQuery
+	metadata["BIGQUERY:use_legacy_sql"] = strconv.FormatBool(md.UseLegacySQL)
+	metadata["BIGQUERY:use_standard_sql"] = strconv.FormatBool(md.UseStandardSQL)
 	if md.TimePartitioning != nil {
 		// "DAY", "HOUR", "MONTH", "YEAR"
-		metadata["TimePartitioning.Type"] = string(md.TimePartitioning.Type)
+		metadata["BIGQUERY:time_partitioning:type"] = string(md.TimePartitioning.Type)
 		if md.TimePartitioning.Expiration != 0 {
-			metadata["TimePartitioning.Expiration"] = md.TimePartitioning.Expiration.String()
+			metadata["BIGQUERY:time_partitioning:expiration"] = md.TimePartitioning.Expiration.String()
 		}
 		if md.TimePartitioning.Field != "" {
-			metadata["TimePartitioning.Field"] = md.TimePartitioning.Field
+			metadata["BIGQUERY:time_partitioning:field"] = md.TimePartitioning.Field
 		}
 	}
 	if md.RangePartitioning != nil {
 		if md.RangePartitioning.Field != "" {
-			metadata["RangePartitioning.Field"] = md.RangePartitioning.Field
+			metadata["BIGQUERY:range_partitioning:field"] = md.RangePartitioning.Field
 		}
 		if md.RangePartitioning.Range != nil {
-			metadata["RangePartitioning.Range.Start"] = strconv.FormatInt(md.RangePartitioning.Range.Start, 10)
-			metadata["RangePartitioning.Range.End"] = strconv.FormatInt(md.RangePartitioning.Range.End, 10)
-			metadata["RangePartitioning.Range.Interval"] = strconv.FormatInt(md.RangePartitioning.Range.Interval, 10)
+			metadata["BIGQUERY:range_partitioning:range:start"] = strconv.FormatInt(md.RangePartitioning.Range.Start, 10)
+			metadata["BIGQUERY:range_partitioning:range:end"] = strconv.FormatInt(md.RangePartitioning.Range.End, 10)
+			metadata["BIGQUERY:range_partitioning:range:interval"] = strconv.FormatInt(md.RangePartitioning.Range.Interval, 10)
 		}
 	}
-	// Downstream consumers expect this key to always be present, so emit
-	// it unconditionally rather than gating on the bool being true.
-	metadata["RequirePartitionFilter"] = strconv.FormatBool(md.RequirePartitionFilter)
+
+	metadata["BIGQUERY:require_partition_filter"] = strconv.FormatBool(md.RequirePartitionFilter)
 	if md.Clustering != nil {
-		metadata["Clustering.Fields"] = encodeJson[[]string, string](md.Clustering.Fields)
+		metadata["BIGQUERY:clustering:fields"] = encodeJson[[]string, string](md.Clustering.Fields)
 	}
-	metadata["ExpirationTime"] = md.ExpirationTime.Format(time.RFC3339Nano)
-	metadata["Labels"] = encodeJson[map[string]string, string](md.Labels)
+	metadata["BIGQUERY:expiration_time"] = md.ExpirationTime.Format(time.RFC3339Nano)
+	metadata["BIGQUERY:labels"] = encodeJson[map[string]string, string](md.Labels)
 	// TODO: ExternalDataConfig
 	if md.ExternalDataConfig != nil {
-		metadata["ExternalDataConfig.SourceFormat"] = string(md.ExternalDataConfig.SourceFormat)
-		metadata["ExternalDataConfig.SourceURIs"] = encodeJson[[]string, string](md.ExternalDataConfig.SourceURIs)
+		metadata["BIGQUERY:external_data_config:source_format"] = string(md.ExternalDataConfig.SourceFormat)
+		metadata["BIGQUERY:external_data_config:source_uris"] = encodeJson[[]string, string](md.ExternalDataConfig.SourceURIs)
 		// TODO: Schema
-		metadata["ExternalDataConfig.AutoDetect"] = strconv.FormatBool(md.ExternalDataConfig.AutoDetect)
-		metadata["ExternalDataConfig.Compression"] = string(md.ExternalDataConfig.Compression)
-		metadata["ExternalDataConfig.IgnoreUnknownValues"] = strconv.FormatBool(md.ExternalDataConfig.IgnoreUnknownValues)
-		metadata["ExternalDataConfig.MaxBadRecords"] = strconv.FormatInt(md.ExternalDataConfig.MaxBadRecords, 10)
+		metadata["BIGQUERY:external_data_config:auto_detect"] = strconv.FormatBool(md.ExternalDataConfig.AutoDetect)
+		metadata["BIGQUERY:external_data_config:compression"] = string(md.ExternalDataConfig.Compression)
+		metadata["BIGQUERY:external_data_config:ignore_unknown_values"] = strconv.FormatBool(md.ExternalDataConfig.IgnoreUnknownValues)
+		metadata["BIGQUERY:external_data_config:max_bad_records"] = strconv.FormatInt(md.ExternalDataConfig.MaxBadRecords, 10)
 		// TODO: Options, do we need this? It looks like it contains the same thing as ExternalDataConfig?
 		if md.ExternalDataConfig.HivePartitioningOptions != nil {
-			metadata["ExternalDataConfig.HivePartitioningOptions.Mode"] = string(md.ExternalDataConfig.HivePartitioningOptions.Mode)
-			metadata["ExternalDataConfig.HivePartitioningOptions.SourceURIPrefix"] = md.ExternalDataConfig.HivePartitioningOptions.SourceURIPrefix
-			metadata["ExternalDataConfig.HivePartitioningOptions.RequirePartitionFilter"] = strconv.FormatBool(md.ExternalDataConfig.HivePartitioningOptions.RequirePartitionFilter)
+			metadata["BIGQUERY:external_data_config:hive_partitioning_options:mode"] = string(md.ExternalDataConfig.HivePartitioningOptions.Mode)
+			metadata["BIGQUERY:external_data_config:hive_partitioning_options:source_uri_prefix"] = md.ExternalDataConfig.HivePartitioningOptions.SourceURIPrefix
+			metadata["BIGQUERY:external_data_config:hive_partitioning_options:require_partition_filter"] = strconv.FormatBool(md.ExternalDataConfig.HivePartitioningOptions.RequirePartitionFilter)
 		}
-		metadata["ExternalDataConfig.DecimalTargetTypes"] = encodeJson[[]bigquery.DecimalTargetType, bigquery.DecimalTargetType](md.ExternalDataConfig.DecimalTargetTypes)
-		metadata["ExternalDataConfig.ConnectionID"] = md.ExternalDataConfig.ConnectionID
-		metadata["ExternalDataConfig.ReferenceFileSchemaURI"] = md.ExternalDataConfig.ReferenceFileSchemaURI
-		metadata["ExternalDataConfig.MetadataCacheMode"] = string(md.ExternalDataConfig.MetadataCacheMode)
+		metadata["BIGQUERY:external_data_config:decimal_target_types"] = encodeJson[[]bigquery.DecimalTargetType, bigquery.DecimalTargetType](md.ExternalDataConfig.DecimalTargetTypes)
+		metadata["BIGQUERY:external_data_config:connection_id"] = md.ExternalDataConfig.ConnectionID
+		metadata["BIGQUERY:external_data_config:reference_file_schema_uri"] = md.ExternalDataConfig.ReferenceFileSchemaURI
+		metadata["BIGQUERY:external_data_config:metadata_cache_mode"] = string(md.ExternalDataConfig.MetadataCacheMode)
 	}
 	if md.EncryptionConfig != nil {
-		metadata["EncryptionConfig.KMSKeyName"] = md.EncryptionConfig.KMSKeyName
+		metadata["BIGQUERY:encryption_config:kms_key_name"] = md.EncryptionConfig.KMSKeyName
 	}
-	metadata["FullID"] = md.FullID
-	metadata["Type"] = string(md.Type)
-	metadata["CreationTime"] = md.CreationTime.Format(time.RFC3339Nano)
-	metadata["LastModifiedTime"] = md.LastModifiedTime.Format(time.RFC3339Nano)
-	metadata["NumBytes"] = strconv.FormatInt(md.NumBytes, 10)
-	metadata["NumLongTermBytes"] = strconv.FormatInt(md.NumLongTermBytes, 10)
-	metadata["NumRows"] = strconv.FormatUint(md.NumRows, 10)
+	metadata["BIGQUERY:full_id"] = md.FullID
+	metadata["BIGQUERY:type"] = string(md.Type)
+	metadata["BIGQUERY:creation_time"] = md.CreationTime.Format(time.RFC3339Nano)
+	metadata["BIGQUERY:last_modified_time"] = md.LastModifiedTime.Format(time.RFC3339Nano)
+	metadata["BIGQUERY:num_bytes"] = strconv.FormatInt(md.NumBytes, 10)
+	metadata["BIGQUERY:num_long_term_bytes"] = strconv.FormatInt(md.NumLongTermBytes, 10)
+	metadata["BIGQUERY:num_rows"] = strconv.FormatUint(md.NumRows, 10)
 	if md.SnapshotDefinition != nil {
-		metadata["SnapshotDefinition.BaseTableReference"] = md.SnapshotDefinition.BaseTableReference.FullyQualifiedName()
-		metadata["SnapshotDefinition.SnapshotTime"] = md.SnapshotDefinition.SnapshotTime.Format(time.RFC3339Nano)
+		metadata["BIGQUERY:snapshot_definition:base_table_reference"] = md.SnapshotDefinition.BaseTableReference.FullyQualifiedName()
+		metadata["BIGQUERY:snapshot_definition:snapshot_time"] = md.SnapshotDefinition.SnapshotTime.Format(time.RFC3339Nano)
 	}
 	if md.CloneDefinition != nil {
-		metadata["CloneDefinition.BaseTableReference"] = md.CloneDefinition.BaseTableReference.FullyQualifiedName()
-		metadata["CloneDefinition.CloneTime"] = md.CloneDefinition.CloneTime.Format(time.RFC3339Nano)
+		metadata["BIGQUERY:clone_definition:base_table_reference"] = md.CloneDefinition.BaseTableReference.FullyQualifiedName()
+		metadata["BIGQUERY:clone_definition:clone_time"] = md.CloneDefinition.CloneTime.Format(time.RFC3339Nano)
 	}
 	if md.StreamingBuffer != nil {
-		metadata["StreamingBuffer.EstimatedBytes"] = strconv.FormatUint(md.StreamingBuffer.EstimatedBytes, 10)
-		metadata["StreamingBuffer.EstimatedRows"] = strconv.FormatUint(md.StreamingBuffer.EstimatedRows, 10)
-		metadata["StreamingBuffer.OldestEntryTime"] = md.StreamingBuffer.OldestEntryTime.Format(time.RFC3339Nano)
+		metadata["BIGQUERY:streaming_buffer:estimated_bytes"] = strconv.FormatUint(md.StreamingBuffer.EstimatedBytes, 10)
+		metadata["BIGQUERY:streaming_buffer:estimated_rows"] = strconv.FormatUint(md.StreamingBuffer.EstimatedRows, 10)
+		metadata["BIGQUERY:streaming_buffer:oldest_entry_time"] = md.StreamingBuffer.OldestEntryTime.Format(time.RFC3339Nano)
 	}
-	metadata["ETag"] = md.ETag
-	metadata["DefaultCollation"] = md.DefaultCollation
+	metadata["BIGQUERY:etag"] = md.ETag
+	metadata["BIGQUERY:default_collation"] = md.DefaultCollation
 	if md.TableConstraints != nil {
 		if md.TableConstraints.PrimaryKey != nil {
-			metadata["TableConstraints.PrimaryKey.Columns"] = encodeJson[[]string, string](md.TableConstraints.PrimaryKey.Columns)
+			metadata["BIGQUERY:table_constraints:primary_key:columns"] = encodeJson[[]string, string](md.TableConstraints.PrimaryKey.Columns)
 		}
 		// TODO: TableConstraints.ForeignKeys, how do we represent list of structs?
 	}
-	metadata["ResourceTags"] = encodeJson[map[string]string, string](md.ResourceTags)
+	metadata["BIGQUERY:resource_tags"] = encodeJson[map[string]string, string](md.ResourceTags)
+
+	// Preserve legacy keys for backward compatibility
+	for snakeKey, camelKey := range legacyKeysMap {
+		if val, ok := metadata[snakeKey]; ok {
+			metadata[camelKey] = val
+		}
+	}
+
 	tableMetadata := arrow.MetadataFrom(metadata)
 
 	fields := make([]arrow.Field, len(md.Schema))
@@ -1457,6 +1356,7 @@ func (c *connectionImpl) getTableSchemaWithFilter(ctx context.Context, catalog *
 	return schema, nil
 }
 
+// TODO: migrate field keys to the new "BIGQUERY:<key>" convention
 func buildField(schema *bigquery.FieldSchema, level uint) (arrow.Field, error) {
 	field := arrow.Field{Name: schema.Name}
 	metadata := make(map[string]string)
@@ -1492,8 +1392,6 @@ func buildField(schema *bigquery.FieldSchema, level uint) (arrow.Field, error) {
 		field.Type = arrow.PrimitiveTypes.Int64
 	case bigquery.FloatFieldType:
 		field.Type = arrow.PrimitiveTypes.Float64
-		// NOTE: FloatFieldType is "FLOAT", which is invalid as a literal in BigQuery
-		richSqlType = "FLOAT64"
 	case bigquery.BooleanFieldType:
 		field.Type = arrow.FixedWidthTypes.Boolean
 	case bigquery.TimestampFieldType:
@@ -1584,10 +1482,14 @@ func buildField(schema *bigquery.FieldSchema, level uint) (arrow.Field, error) {
 	if schema.Repeated {
 		// Keep most of the metadata on the top level field, but the
 		// extension has to go on the child
-		var childMetadata map[string]string
+		childMetadata := make(map[string]string)
 		if ext, ok := metadata["ARROW:extension:name"]; ok {
-			childMetadata = map[string]string{"ARROW:extension:name": ext}
+			childMetadata["ARROW:extension:name"] = ext
 			delete(metadata, "ARROW:extension:name")
+		}
+		if ext, ok := metadata["ARROW:extension:metadata"]; ok {
+			childMetadata["ARROW:extension:metadata"] = ext
+			delete(metadata, "ARROW:extension:metadata")
 		}
 		field.Type = arrow.ListOfField(arrow.Field{
 			Name:     "item",
@@ -1623,44 +1525,24 @@ func (c *connectionImpl) Token() (*oauth2.Token, error) {
 	}, nil
 }
 
-// newTokenExchangeTransport returns the transport for OAuth token-exchange
-// requests. A custom http.Transport defaults Proxy to nil, unlike
-// http.DefaultTransport, so it must be set explicitly for the token exchange
-// to honor HTTPS_PROXY/NO_PROXY like the rest of the driver's HTTP traffic.
-// See dbt-labs/dbt-core#14470.
-func newTokenExchangeTransport(serverName string) *http.Transport {
-	return &http.Transport{
-		Proxy:           http.ProxyFromEnvironment,
-		TLSClientConfig: &tls.Config{ServerName: serverName},
-	}
-}
-
 func (c *connectionImpl) getAccessToken() (*bigQueryTokenResponse, error) {
 	params := url.Values{}
 	params.Add("grant_type", "refresh_token")
 	params.Add("client_id", c.clientID)
 	params.Add("client_secret", c.clientSecret)
 	params.Add("refresh_token", c.refreshToken)
-	if len(c.impersonateScopes) > 0 {
-		params.Add("scope", strings.Join(c.impersonateScopes, " "))
-	}
-	endpoint := c.accessTokenEndpoint
-	if endpoint == "" {
-		endpoint = AccessTokenEndpoint
-	}
-	serverName := c.accessTokenServerName
-	if serverName == "" {
-		serverName = AccessTokenServerName
-	}
-	req, err := http.NewRequest("POST", endpoint, bytes.NewBufferString(params.Encode()))
+	req, err := http.NewRequest("POST", AccessTokenEndpoint, bytes.NewBufferString(params.Encode()))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
 
+	tr := &http.Transport{
+		TLSClientConfig: &tls.Config{ServerName: AccessTokenServerName},
+	}
 	client := &http.Client{
-		Transport: newTokenExchangeTransport(serverName),
+		Transport: tr,
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -1704,12 +1586,20 @@ func (c *connectionImpl) getAccessToken() (*bigQueryTokenResponse, error) {
 	return &tokenResponse, nil
 }
 
-func detectCredentialTypeFromFile(filename string) (option.CredentialsType, error) {
+func readCredentialFile(filename string) ([]byte, error) {
 	data, err := os.ReadFile(filename)
 	if err != nil {
-		return "", fmt.Errorf("read credential file: %w", err)
+		if pathErr, ok := errors.AsType[*os.PathError](err); ok {
+			return nil, pathErr.Err
+		}
+		return nil, err
 	}
-	return detectCredentialTypeFromJSON(data)
+	// google.golang.org/api treats an empty byte slice in WithAuthCredentialsJSON
+	// as unset and falls back to ADC, so reject empty or whitespace-only files here.
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, errors.New("credential file is empty")
+	}
+	return data, nil
 }
 
 func detectCredentialTypeFromJSON(data []byte) (option.CredentialsType, error) {
@@ -1723,4 +1613,23 @@ func detectCredentialTypeFromJSON(data []byte) (option.CredentialsType, error) {
 		return "", fmt.Errorf("missing 'type' field in credential JSON")
 	}
 	return option.CredentialsType(f.Type), nil
+}
+
+func canonicalTableType(kind string) string {
+	switch kind {
+	case "BASE TABLE":
+		return string(bigquery.RegularTable)
+	case string(bigquery.MaterializedView):
+		return "MATERIALIZED VIEW"
+	default:
+		return kind
+	}
+}
+
+func (c *connectionImpl) GetObjects(ctx context.Context, depth adbc.ObjectDepth, catalog, schema, table, column *string, types []string) (array.RecordReader, error) {
+	types = slices.Clone(types)
+	for i, kind := range types {
+		types[i] = canonicalTableType(kind)
+	}
+	return driverbase.EnumerateObjects(ctx, c, c.Alloc, -1, depth, catalog, schema, table, column, types)
 }

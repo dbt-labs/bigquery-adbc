@@ -854,6 +854,10 @@ func (st *statement) queryClient() *bigquery.Client {
 func (st *statement) query() *bigquery.Query {
 	query := st.queryClient().Query("")
 	query.QueryConfig = st.queryConfig
+	// See connectionImpl.exec: a default project without a dataset is rejected.
+	if query.DefaultDatasetID == "" {
+		query.DefaultProjectID = ""
+	}
 	if sessionId := st.cnxn.sessionID; sessionId != nil && *sessionId != "" {
 		query.ConnectionProperties = append(query.ConnectionProperties, &bigquery.ConnectionProperty{
 			Key:   "session_id",

@@ -640,8 +640,12 @@ func (c *connectionImpl) ListTableTypes(ctx context.Context) ([]string, error) {
 
 func (c *connectionImpl) exec(ctx context.Context, stmt string, config func(*bigquery.QueryConfig)) (*bigquery.JobStatus, error) {
 	query := c.client.Query(stmt)
-	query.DefaultProjectID = c.catalog
-	query.DefaultDatasetID = c.dbSchema
+	// The client sends a dataset reference when either field is set, and
+	// BigQuery rejects one with an empty dataset ID.
+	if c.dbSchema != "" {
+		query.DefaultProjectID = c.catalog
+		query.DefaultDatasetID = c.dbSchema
+	}
 	if c.sessionID != nil {
 		query.ConnectionProperties = append(query.ConnectionProperties, &bigquery.ConnectionProperty{
 			Key:   "session_id",

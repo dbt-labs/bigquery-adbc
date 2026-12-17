@@ -26,8 +26,8 @@ class BigQueryQuirks(model.DriverQuirks):
     vendor_name = "BigQuery"
     # BigQuery doesn't really have a public facing version, so use the client
     # version instead
-    vendor_version = "cloud.google.com/go/bigquery v1.77.0"
-    short_version = "1.77.0"
+    vendor_version = "cloud.google.com/go/bigquery v1.86.4"
+    short_version = "1.86.4"
     features = model.DriverFeatures(
         connection_get_table_schema=True,
         # TODO(lidavidm): this is a bit weird; it does work, but we'd need two
@@ -52,6 +52,10 @@ class BigQueryQuirks(model.DriverQuirks):
         current_catalog=model.FromEnv("GOOGLE_CLOUD_PROJECT"),
         current_schema=model.FromEnv("BIGQUERY_DATASET_ID"),
         secondary_schema=model.FromEnv("BIGQUERY_SECONDARY_DATASET_ID"),
+        supported_info_fields={
+            "sql_schema_term": "Dataset",
+            "sql_catalog_term": "Project",
+        },
         supported_xdbc_fields=[
             "xdbc_data_type",
             "xdbc_type_name",
@@ -64,11 +68,12 @@ class BigQueryQuirks(model.DriverQuirks):
             "xdbc_scope_schema",
             "xdbc_scope_table",
         ],
+        get_objects_tabletypes_filter=True,
     )
     setup = model.DriverSetup(
         database={
-            "adbc.bigquery.sql.project_id": model.FromEnv("GOOGLE_CLOUD_PROJECT"),
-            "adbc.bigquery.sql.dataset_id": model.FromEnv("BIGQUERY_DATASET_ID"),
+            "bigquery.project_id": model.FromEnv("GOOGLE_CLOUD_PROJECT"),
+            "bigquery.dataset_id": model.FromEnv("BIGQUERY_DATASET_ID"),
         },
         connection={},
         statement={},
@@ -116,9 +121,9 @@ class BigQueryQuirks(model.DriverQuirks):
                                     "bigquery.bulk_ingest.method": {
                                         "apply": "storage_write",
                                         "revert": "load",
-                                    }
-                                }
-                            }
+                                    },
+                                },
+                            },
                         },
                         "tags": {
                             "broken-vendor": None,

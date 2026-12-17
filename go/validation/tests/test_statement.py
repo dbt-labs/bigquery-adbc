@@ -14,7 +14,9 @@
 
 import uuid
 
+import adbc_driver_manager.dbapi
 import adbc_drivers_validation.tests.statement as statement_tests
+import pytest
 
 from . import bigquery, utils
 
@@ -45,7 +47,7 @@ def test_dry_run(driver, conn) -> None:
 
         cursor.execute("SELECT 1 AS a, 'foobar' as b", parameters=[(1,), (2,)])
         schema = cursor.fetchallarrow().schema
-        assert schema.metadata[b"BIGQUERY:Statistics:Query:StatementType"] == b"SELECT"
+        assert schema.metadata[b"BIGQUERY:statistics:query:statement_type"] == b"SELECT"
 
 
 def test_script_no_results(driver, conn) -> None:
@@ -72,7 +74,8 @@ def test_script_no_results(driver, conn) -> None:
             assert not cursor.description
             schema = cursor.fetch_arrow_table().schema
             assert (
-                schema.metadata[b"BIGQUERY:Statistics:Query:StatementType"] == b"SCRIPT"
+                schema.metadata[b"BIGQUERY:statistics:query:statement_type"]
+                == b"SCRIPT"
             )
 
             cursor.execute(f"SELECT val FROM {target_table} WHERE idx = 1")
@@ -88,74 +91,52 @@ def test_script_results(driver, conn) -> None:
         cursor.execute("SELECT 1; SELECT 'foobar'")
         table = cursor.fetch_arrow_table()
         schema = table.schema
-        assert schema.metadata[b"BIGQUERY:Statistics:Query:StatementType"] == b"SCRIPT"
+        assert schema.metadata[b"BIGQUERY:statistics:query:statement_type"] == b"SCRIPT"
 
         assert len(table) == 1, repr(table)
 
 
-def test_script_ending_without_results(driver, conn) -> None:
+QUERY_ID_KEY = b"BIGQUERY:query_id"
+
+
+def test_query_id_metadata(driver, conn) -> None:
+    # The job ID that produced the result set is published on the result
+    # schema so callers can correlate a result set with a BigQuery job.
     with conn.cursor() as cursor:
-        cursor.execute("""
-        CREATE TEMP TABLE staging AS SELECT 1 AS x;
-        SELECT * FROM staging;
-        DROP TABLE staging;
-        """)
-        assert not cursor.description
-        table = cursor.fetch_arrow_table()
-        assert (
-            table.schema.metadata[b"BIGQUERY:Statistics:Query:StatementType"]
-            == b"SCRIPT"
-        )
-        assert len(table) == 0, repr(table)
+        cursor.execute("SELECT 1 AS a")
+        first = cursor.fetch_arrow_table().schema.metadata[QUERY_ID_KEY]
+        assert first
+
+        cursor.execute("SELECT 1 AS a")
+        second = cursor.fetch_arrow_table().schema.metadata[QUERY_ID_KEY]
+        assert second
+
+        # Each execution is a distinct job, so it gets a distinct ID.
+        assert first != second
 
 
-STORAGE_API_DISABLED = "bigquery.query.use_storage_api_disabled_client"
-
-
-def test_disable_storage_api_option_roundtrip(driver, conn) -> None:
+def test_query_id_metadata_bound(driver, conn) -> None:
     with conn.cursor() as cursor:
-        statement = cursor.adbc_statement
-        assert statement.get_option(STORAGE_API_DISABLED) == "false"
-        statement.set_options(**{STORAGE_API_DISABLED: "true"})
-        assert statement.get_option(STORAGE_API_DISABLED) == "true"
+        cursor.execute("SELECT ? AS a", parameters=(1,))
+        assert cursor.fetch_arrow_table().schema.metadata[QUERY_ID_KEY]
 
 
-def test_disable_storage_api_pseudo_columns(driver, conn) -> None:
-    # Ingestion-time partitioning is what exposes _PARTITIONDATE and
-    # _PARTITIONTIME. Routing through the row-based reader must return their
-    # values rather than nulls.
-    table = "validation_disable_storage_api_pseudo_columns"
+def test_query_id_metadata_dry_run(driver, conn) -> None:
     with conn.cursor() as cursor:
-        cursor.execute(
-            f"CREATE OR REPLACE TABLE {table} (a INT64) PARTITION BY _PARTITIONDATE"
-        )
-        cursor.execute(f"INSERT INTO {table} (a) VALUES (7)")
-
-    try:
-        with conn.cursor() as cursor:
-            cursor.adbc_statement.set_options(**{STORAGE_API_DISABLED: "true"})
-            cursor.execute(
-                f"SELECT a, _PARTITIONDATE AS pd, _PARTITIONTIME AS pt FROM {table}"
-            )
-            rows = cursor.fetch_arrow_table().to_pylist()
-
-        assert len(rows) == 1
-        # INT64 columns need an integer builder on the row-based path.
-        assert rows[0]["a"] == 7
-        assert rows[0]["pd"] is not None
-        assert rows[0]["pt"] is not None
-    finally:
-        with conn.cursor() as cursor:
-            driver.try_drop_table(cursor, table_name=table)
+        cursor.adbc_statement.set_options(**{"bigquery.query.dry_run": "true"})
+        cursor.execute("SELECT 1 AS a")
+        assert QUERY_ID_KEY not in cursor.fetch_arrow_table().schema.metadata
 
 
-def test_disable_storage_api_pagination(driver, conn) -> None:
-    # The row-based iterator paginates every 1000 rows. Ensure iterating over
-    # all batches returns the entire result set
+def test_link_failed_job(driver, conn) -> None:
     with conn.cursor() as cursor:
-        cursor.adbc_statement.set_options(**{STORAGE_API_DISABLED: "true"})
-        cursor.execute("SELECT x FROM UNNEST(GENERATE_ARRAY(1, 2000)) AS x")
-        table = cursor.fetch_arrow_table()
-        assert len(table) == 2000
-        assert table["x"][0].as_py() == 1
-        assert table["x"][1999].as_py() == 2000
+        cursor.adbc_statement.set_options()
+        with pytest.raises(adbc_driver_manager.dbapi.Error) as excinfo:
+            cursor.execute("SELECT 1/0")
+        message = str(excinfo.value)
+
+    assert "https://console.cloud.google.com/bigquery?project=" in message
+    assert "&j=bq:" in message
+    assert "&page=queryresults" in message
+    # The underlying BigQuery error is preserved, not replaced by the link.
+    assert "division by zero" in message

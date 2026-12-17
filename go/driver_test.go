@@ -28,10 +28,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"cloud.google.com/go/bigquery"
 	driver "github.com/adbc-drivers/bigquery/go"
@@ -43,6 +45,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/arrow-go/v18/arrow/decimal256"
+	"github.com/apache/arrow-go/v18/arrow/flight/flightsql"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
@@ -50,6 +53,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"google.golang.org/api/iterator"
 )
 
 type BigQueryQuirks struct {
@@ -320,7 +324,8 @@ func (q *BigQueryQuirks) SupportsConcurrentStatements() bool          { return f
 func (q *BigQueryQuirks) SupportsCurrentCatalogSchema() bool          { return true }
 func (q *BigQueryQuirks) SupportsExecuteSchema() bool                 { return false }
 func (q *BigQueryQuirks) SupportsGetSetOptions() bool                 { return true }
-func (q *BigQueryQuirks) SupportsPartitionedData() bool               { return false }
+func (q *BigQueryQuirks) SupportsGetTableSchema() bool                { return true }
+func (q *BigQueryQuirks) SupportsPartitionedData() bool               { return true }
 func (q *BigQueryQuirks) SupportsStatistics() bool                    { return true }
 func (q *BigQueryQuirks) SupportsTransactions() bool                  { return false }
 func (q *BigQueryQuirks) SupportsGetParameterSchema() bool            { return false }
@@ -337,13 +342,17 @@ func (q *BigQueryQuirks) GetMetadata(code adbc.InfoCode) any {
 	case adbc.InfoDriverVersion:
 		return "(unknown or development build)"
 	case adbc.InfoDriverArrowVersion:
-		return "(unknown or development build)"
+		return "v18.9.0"
 	case adbc.InfoVendorVersion:
-		return ""
+		return "cloud.google.com/go/bigquery v1.86.4"
 	case adbc.InfoVendorArrowVersion:
 		return "(unknown or development build)"
 	case adbc.InfoDriverADBCVersion:
 		return adbc.AdbcVersion1_1_0
+	case adbc.InfoCode(flightsql.SqlInfoCatalogTerm):
+		return "Project"
+	case adbc.InfoCode(flightsql.SqlInfoSchemaTerm):
+		return "Dataset"
 	case adbc.InfoVendorName:
 		return "BigQuery"
 	}
@@ -562,16 +571,29 @@ func (t *bigQueryConnectionTests) TestMetadataGetObjectsColumnsXdbc() {
 
 func TestValidation(t *testing.T) {
 	withQuirks(t, func(q *BigQueryQuirks) {
-		suite.Run(t, &validation.DatabaseTests{Quirks: q})
-		suite.Run(t, &bigQueryConnectionTests{validation.ConnectionTests{Quirks: q}})
-		suite.Run(t, &validation.StatementTests{Quirks: q})
-
 		suite.Run(t, &BigQueryTests{Quirks: q})
-		suite.Run(t, &ErrorTestSuite{
-			BigQueryTestSuite{
-				project: q.catalogName,
-				dataset: q.schemaName,
-			},
+
+		t.Run("Impersonated", func(t *testing.T) {
+			suite.Run(t, &BigQueryImpersonatedTests{Quirks: q})
+		})
+
+		t.Run("Database", func(t *testing.T) {
+			suite.Run(t, &validation.DatabaseTests{Quirks: q})
+		})
+		t.Run("Connection", func(t *testing.T) {
+			suite.Run(t, &bigQueryConnectionTests{validation.ConnectionTests{Quirks: q}})
+		})
+		t.Run("Statement", func(t *testing.T) {
+			suite.Run(t, &validation.StatementTests{Quirks: q})
+		})
+
+		t.Run("Errors", func(t *testing.T) {
+			suite.Run(t, &ErrorTestSuite{
+				BigQueryTestSuite{
+					project: q.catalogName,
+					dataset: q.schemaName,
+				},
+			})
 		})
 	})
 }
@@ -653,10 +675,12 @@ func (suite *BigQueryTests) TestCreateView() {
 func (suite *BigQueryTests) TestNewDatabaseGetSetOptions() {
 	key1, val1 := driver.OptionProjectID, "val1"
 	key2, val2 := driver.OptionDatasetID, "val2"
+	key3, val3 := driver.OptionCustomUserAgent, "MyCustomToken/1.2.3"
 
 	db, err := suite.driver.NewDatabaseWithContext(suite.ctx, map[string]string{
 		key1: val1,
 		key2: val2,
+		key3: val3,
 	})
 	suite.NoError(err)
 	suite.NotNil(db)
@@ -671,6 +695,10 @@ func (suite *BigQueryTests) TestNewDatabaseGetSetOptions() {
 	optVal2, err := getSetDB.GetOption(suite.ctx, key2)
 	suite.NoError(err)
 	suite.Equal(optVal2, val2)
+
+	optVal3, err := getSetDB.GetOption(suite.ctx, key3)
+	suite.NoError(err)
+	suite.Equal(val3, optVal3)
 }
 
 func (suite *BigQueryTests) TestEmptyResultSet() {
@@ -792,6 +820,157 @@ func (suite *BigQueryTests) TestBulkInsertWrite() {
 	}
 	suite.Require().NoError(rdr.Err())
 	suite.Equal([]string{"one", "two", "three", "four", "five", "six"}, results)
+}
+
+func (suite *BigQueryTests) TestBulkIngestTargetCatalog() {
+	schema := arrow.NewSchema([]arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+	}, nil)
+
+	queryIDs := func(table string) []int64 {
+		suite.T().Helper()
+		suite.Require().NoError(suite.stmt.SetSqlQuery(suite.ctx, fmt.Sprintf("SELECT id FROM `%s.%s` ORDER BY id ASC", suite.Quirks.schemaName, table)))
+		rdr, _, err := suite.stmt.ExecuteQuery(suite.ctx)
+		suite.Require().NoError(err)
+		defer rdr.Release()
+
+		var ids []int64
+		for rdr.Next() {
+			batch := rdr.RecordBatch()
+			col := batch.Column(0).(*array.Int64)
+			for i := range int(batch.NumRows()) {
+				ids = append(ids, col.Value(i))
+			}
+		}
+		suite.Require().NoError(rdr.Err())
+		return ids
+	}
+
+	nonexistentProject := fmt.Sprintf("adbc-nonexistent-%s", uuid.New().String()[:8])
+
+	for _, method := range []string{driver.OptionValueBulkIngestMethodLoad, driver.OptionValueBulkIngestMethodStorageWrite} {
+		suite.Run(method, func() {
+			// Seed a table in the initial project so replace-mode attempts against
+			// another catalog prove the initial project's table is not dropped or overwritten.
+			seedTable := "bulk_ingest_catalog_seed_" + method
+			seedRec := testutil.RecordFromJSON(suite.T(), suite.Quirks.Alloc(), schema, `[{"id": 1}]`)
+			defer seedRec.Release()
+			suite.Require().NoError(suite.Quirks.CreateSampleTable(seedTable, seedRec))
+
+			suite.Run("SetCurrentCatalog targets switched project", func() {
+				cnxn, err := suite.db.Open(suite.ctx)
+				suite.Require().NoError(err)
+				defer testutil.CheckedCloseWithContext(suite.T(), cnxn, suite.ctx)
+
+				suite.Require().NoError(cnxn.(adbc.GetSetOptionsWithContext).SetOption(suite.ctx, adbc.OptionKeyCurrentCatalog, nonexistentProject))
+
+				stmt, err := cnxn.NewStatement(suite.ctx)
+				suite.Require().NoError(err)
+				defer testutil.CheckedCloseWithContext(suite.T(), stmt, suite.ctx)
+
+				rec := testutil.RecordFromJSON(suite.T(), suite.Quirks.Alloc(), schema, `[{"id": 99}]`)
+				defer rec.Release()
+				suite.Require().NoError(stmt.Bind(suite.ctx, rec))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, driver.OptionBulkIngestMethod, method))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, adbc.OptionKeyIngestTargetTable, seedTable))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, adbc.OptionKeyIngestMode, adbc.OptionValueIngestModeReplace))
+
+				_, err = stmt.ExecuteUpdate(suite.ctx)
+				suite.Require().ErrorContains(err, "create table")
+				suite.Equal([]int64{1}, queryIDs(seedTable))
+			})
+
+			suite.Run("statement default_project_id targets overridden project", func() {
+				stmt, err := suite.cnxn.NewStatement(suite.ctx)
+				suite.Require().NoError(err)
+				defer testutil.CheckedCloseWithContext(suite.T(), stmt, suite.ctx)
+
+				rec := testutil.RecordFromJSON(suite.T(), suite.Quirks.Alloc(), schema, `[{"id": 99}]`)
+				defer rec.Release()
+				suite.Require().NoError(stmt.Bind(suite.ctx, rec))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, driver.OptionBulkIngestMethod, method))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, driver.OptionQueryDefaultProjectID, nonexistentProject))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, adbc.OptionKeyIngestTargetTable, seedTable))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, adbc.OptionKeyIngestMode, adbc.OptionValueIngestModeReplace))
+
+				_, err = stmt.ExecuteUpdate(suite.ctx)
+				suite.Require().ErrorContains(err, "create table")
+				suite.Equal([]int64{1}, queryIDs(seedTable))
+			})
+
+			suite.Run("explicit target_catalog overrides SetCurrentCatalog", func() {
+				table := "bulk_ingest_catalog_override_" + method
+				cnxn, err := suite.db.Open(suite.ctx)
+				suite.Require().NoError(err)
+				defer testutil.CheckedCloseWithContext(suite.T(), cnxn, suite.ctx)
+
+				suite.Require().NoError(cnxn.(adbc.GetSetOptionsWithContext).SetOption(suite.ctx, adbc.OptionKeyCurrentCatalog, nonexistentProject))
+
+				stmt, err := cnxn.NewStatement(suite.ctx)
+				suite.Require().NoError(err)
+				defer testutil.CheckedCloseWithContext(suite.T(), stmt, suite.ctx)
+
+				rec := testutil.RecordFromJSON(suite.T(), suite.Quirks.Alloc(), schema, `[{"id": 10}, {"id": 20}]`)
+				defer rec.Release()
+				suite.Require().NoError(stmt.Bind(suite.ctx, rec))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, driver.OptionBulkIngestMethod, method))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, adbc.OptionValueIngestTargetCatalog, suite.Quirks.Catalog()))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, adbc.OptionValueIngestTargetDBSchema, suite.Quirks.DBSchema()))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, adbc.OptionKeyIngestTargetTable, table))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, adbc.OptionKeyIngestMode, adbc.OptionValueIngestModeReplace))
+
+				_, err = stmt.ExecuteUpdate(suite.ctx)
+				suite.Require().NoError(err)
+				suite.Equal([]int64{10, 20}, queryIDs(table))
+			})
+
+			suite.Run("cleared default_project_id falls back to client project", func() {
+				table := "bulk_ingest_catalog_fallback_" + method
+				stmt, err := suite.cnxn.NewStatement(suite.ctx)
+				suite.Require().NoError(err)
+				defer testutil.CheckedCloseWithContext(suite.T(), stmt, suite.ctx)
+
+				rec := testutil.RecordFromJSON(suite.T(), suite.Quirks.Alloc(), schema, `[{"id": 30}, {"id": 40}]`)
+				defer rec.Release()
+				suite.Require().NoError(stmt.Bind(suite.ctx, rec))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, driver.OptionBulkIngestMethod, method))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, driver.OptionQueryDefaultProjectID, ""))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, adbc.OptionKeyIngestTargetTable, table))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, adbc.OptionKeyIngestMode, adbc.OptionValueIngestModeReplace))
+
+				_, err = stmt.ExecuteUpdate(suite.ctx)
+				suite.Require().NoError(err)
+				suite.Equal([]int64{30, 40}, queryIDs(table))
+			})
+
+			suite.Run("missing dataset returns invalid state", func() {
+				opts := maps.Clone(suite.Quirks.DatabaseOptions())
+				delete(opts, driver.OptionDatasetID)
+				db, err := suite.driver.NewDatabaseWithContext(suite.ctx, opts)
+				suite.Require().NoError(err)
+				defer testutil.CheckedCloseWithContext(suite.T(), db, suite.ctx)
+
+				cnxn, err := db.Open(suite.ctx)
+				suite.Require().NoError(err)
+				defer testutil.CheckedCloseWithContext(suite.T(), cnxn, suite.ctx)
+
+				stmt, err := cnxn.NewStatement(suite.ctx)
+				suite.Require().NoError(err)
+				defer testutil.CheckedCloseWithContext(suite.T(), stmt, suite.ctx)
+
+				rec := testutil.RecordFromJSON(suite.T(), suite.Quirks.Alloc(), schema, `[{"id": 1}]`)
+				defer rec.Release()
+				suite.Require().NoError(stmt.Bind(suite.ctx, rec))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, driver.OptionBulkIngestMethod, method))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, adbc.OptionKeyIngestTargetTable, "missing_schema_tbl"))
+
+				_, err = stmt.ExecuteUpdate(suite.ctx)
+				var adbcErr adbc.Error
+				suite.Require().ErrorAs(err, &adbcErr)
+				suite.Equal(adbc.StatusInvalidState, adbcErr.Code)
+			})
+		})
+	}
 }
 
 func (suite *BigQueryTests) TestSqlIngestTimestampTypes() {
@@ -1368,6 +1547,301 @@ func (suite *BigQueryTests) TestSqlIngestStructType() {
 	suite.Require().NoError(rdr.Err())
 }
 
+func (suite *BigQueryTests) TestJobCreationOptionalQuery() {
+	suite.Require().NoError(suite.stmt.SetSqlQuery(suite.ctx, "SELECT 42 AS THEANSWER"))
+	suite.Require().NoError(suite.stmt.SetOption(suite.ctx, "bigquery.query.job_creation_mode", "optional"))
+	rdr, n, err := suite.stmt.ExecuteQuery(suite.ctx)
+	suite.Require().NoError(err)
+	defer rdr.Release()
+
+	suite.Equal(-1, rdr.Schema().Metadata().FindKey("BIGQUERY:job_creation_reason"))
+
+	suite.EqualValues(1, n)
+	suite.True(rdr.Next())
+	result := rdr.RecordBatch()
+
+	expectedSchema := arrow.NewSchema([]arrow.Field{
+		{
+			Name: "THEANSWER", Type: arrow.PrimitiveTypes.Int64,
+			Nullable: true,
+		},
+	}, nil)
+	expected := testutil.RecordFromJSON(suite.T(), suite.Quirks.Alloc(), expectedSchema, `[{"THEANSWER": 42}]`)
+	defer expected.Release()
+
+	md := rdr.Schema().Metadata().ToMap()
+	suite.T().Logf("schema metadata: %v", md)
+	for _, key := range []string{
+		"BIGQUERY:statistics:creation_time",
+		"BIGQUERY:statistics:start_time",
+		"BIGQUERY:statistics:end_time",
+		"BIGQUERY:statistics:query:total_bytes_billed",
+		"BIGQUERY:statistics:query:total_bytes_processed",
+		"BIGQUERY:statistics:query:cache_hit",
+		"BIGQUERY:statistics:query:num_dml_affected_rows",
+	} {
+		_, ok := md[key]
+		suite.Truef(ok, "expected metadata key %s to be present", key)
+	}
+
+	suite.Truef(array.RecordEqual(expected, result), "expected: %s\ngot: %s", expected, result)
+
+	suite.False(rdr.Next())
+	suite.Require().NoError(rdr.Err())
+}
+
+func (suite *BigQueryTests) TestJobCreationOptionalFallback() {
+	suite.Require().NoError(suite.stmt.SetSqlQuery(suite.ctx, "SELECT * FROM `bigquery-public-data`.google_books_ngrams_2020.eng_fiction_1 LIMIT 5000"))
+	suite.Require().NoError(suite.stmt.SetOption(suite.ctx, "bigquery.query.job_creation_mode", "optional"))
+	rdr, n, err := suite.stmt.ExecuteQuery(suite.ctx)
+	suite.Require().NoError(err)
+	defer rdr.Release()
+
+	expectedSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "term", Type: arrow.BinaryTypes.String, Nullable: true},
+		{Name: "term_frequency", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+		{Name: "document_frequency", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+		{Name: "tokens", Type: arrow.ListOf(arrow.BinaryTypes.String), Nullable: false},
+		{Name: "has_tag", Type: arrow.FixedWidthTypes.Boolean, Nullable: true},
+		{Name: "years", Type: arrow.ListOf(arrow.StructOf([]arrow.Field{
+			{Name: "year", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+			{Name: "term_frequency", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+			{Name: "document_frequency", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+		}...)), Nullable: false},
+	}, nil)
+
+	reason, ok := rdr.Schema().Metadata().GetValue("BIGQUERY:job_creation_reason")
+	suite.True(ok)
+	suite.T().Log("job creation reason:", reason)
+	suite.NotEmpty(reason)
+
+	// We don't know how many rows are in the stream when we fall back
+	suite.EqualValues(-1, n)
+	nrows := 0
+	for rdr.Next() {
+		suite.Truef(expectedSchema.Equal(rdr.RecordBatch().Schema()), "expected: %s\ngot: %s", expectedSchema, rdr.Schema())
+		nrows += int(rdr.RecordBatch().NumRows())
+	}
+	suite.Equal(5000, nrows)
+	suite.Require().NoError(rdr.Err())
+}
+
+func (suite *BigQueryTests) TestJobCreationOptionalBufferCompression() {
+	suite.Require().NoError(suite.stmt.SetSqlQuery(suite.ctx, "SELECT * FROM `bigquery-public-data`.google_books_ngrams_2020.eng_fiction_1 LIMIT 50"))
+	suite.Require().NoError(suite.stmt.SetOption(suite.ctx, "bigquery.query.arrow_serialization_options.buffer_compression", "zstd"))
+	rdr, n, err := suite.stmt.ExecuteQuery(suite.ctx)
+	suite.Require().NoError(err)
+	defer rdr.Release()
+
+	expectedSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "term", Type: arrow.BinaryTypes.String, Nullable: true},
+		{Name: "term_frequency", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+		{Name: "document_frequency", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+		{Name: "tokens", Type: arrow.ListOf(arrow.BinaryTypes.String), Nullable: false},
+		{Name: "has_tag", Type: arrow.FixedWidthTypes.Boolean, Nullable: true},
+		{Name: "years", Type: arrow.ListOf(arrow.StructOf([]arrow.Field{
+			{Name: "year", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+			{Name: "term_frequency", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+			{Name: "document_frequency", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+		}...)), Nullable: false},
+	}, nil)
+
+	reason, ok := rdr.Schema().Metadata().GetValue("BIGQUERY:job_creation_reason")
+	suite.Falsef(ok, "expected no job creation reason, got: %s", reason)
+
+	suite.EqualValues(50, n)
+	nrows := 0
+	for rdr.Next() {
+		suite.Truef(expectedSchema.Equal(rdr.RecordBatch().Schema()), "expected: %s\ngot: %s", expectedSchema, rdr.Schema())
+		nrows += int(rdr.RecordBatch().NumRows())
+	}
+	suite.Equal(50, nrows)
+	suite.Require().NoError(rdr.Err())
+}
+
+func (suite *BigQueryTests) TestJobCreationOptionalPseudocolumns() {
+	suite.Require().NoError(suite.stmt.SetSqlQuery(suite.ctx, "CREATE TABLE pseudotest (tid INT64) PARTITION BY _PARTITIONDATE"))
+	_, err := suite.stmt.ExecuteUpdate(suite.ctx)
+	suite.Require().NoError(err)
+
+	suite.Require().NoError(suite.stmt.SetSqlQuery(suite.ctx, "INSERT INTO pseudotest (tid) SELECT tid FROM UNNEST(GENERATE_ARRAY(1, 1000)) AS tid"))
+	_, err = suite.stmt.ExecuteUpdate(suite.ctx)
+	suite.Require().NoError(err)
+
+	suite.Require().NoError(suite.stmt.SetSqlQuery(suite.ctx, "SELECT tid, _PARTITIONTIME AS PT FROM pseudotest"))
+	suite.Require().NoError(suite.stmt.SetOption(suite.ctx, "bigquery.query.job_creation_mode", "optional"))
+	rdr, n, err := suite.stmt.ExecuteQuery(suite.ctx)
+	suite.Require().NoError(err)
+	defer rdr.Release()
+
+	reason, ok := rdr.Schema().Metadata().GetValue("BIGQUERY:job_creation_reason")
+	suite.Falsef(ok, "expected no job creation reason, got: %s", reason)
+
+	expectedSchema := arrow.NewSchema([]arrow.Field{
+		{
+			Name:     "tid",
+			Type:     arrow.PrimitiveTypes.Int64,
+			Nullable: true,
+			Metadata: arrow.MetadataFrom(map[string]string{"BIGQUERY:type": "INTEGER"}),
+		},
+		{
+			Name:     "PT",
+			Type:     &arrow.TimestampType{Unit: arrow.Microsecond, TimeZone: "UTC"},
+			Nullable: true,
+			Metadata: arrow.MetadataFrom(map[string]string{"BIGQUERY:type": "TIMESTAMP"}),
+		},
+	}, nil)
+
+	suite.EqualValues(1000, n)
+	suite.Truef(expectedSchema.Equal(rdr.Schema()), "expected: %s\ngot: %s", expectedSchema, rdr.Schema())
+	nrows := 0
+	for rdr.Next() {
+		suite.Truef(expectedSchema.Equal(rdr.RecordBatch().Schema()), "expected: %s\ngot: %s", expectedSchema, rdr.Schema())
+		nrows += int(rdr.RecordBatch().NumRows())
+	}
+	suite.Equal(1000, nrows)
+	suite.Require().NoError(rdr.Err())
+}
+
+func (suite *BigQueryTests) TestJobCreationOptionalFallbackPseudocolumns() {
+	suite.Require().NoError(suite.stmt.SetSqlQuery(suite.ctx, "CREATE TABLE pseudotest2 (tid INT64) PARTITION BY _PARTITIONDATE"))
+	_, err := suite.stmt.ExecuteUpdate(suite.ctx)
+	suite.Require().NoError(err)
+
+	suite.Require().NoError(suite.stmt.SetSqlQuery(suite.ctx, "INSERT INTO pseudotest2 (tid) SELECT tid FROM UNNEST(GENERATE_ARRAY(1, 500000)) AS tid"))
+	_, err = suite.stmt.ExecuteUpdate(suite.ctx)
+	suite.Require().NoError(err)
+
+	suite.Require().NoError(suite.stmt.SetSqlQuery(suite.ctx, "SELECT tid, _PARTITIONTIME AS PT FROM pseudotest2"))
+	suite.Require().NoError(suite.stmt.SetOption(suite.ctx, "bigquery.query.job_creation_mode", "optional"))
+	rdr, n, err := suite.stmt.ExecuteQuery(suite.ctx)
+	suite.Require().NoError(err)
+	defer rdr.Release()
+
+	reason, ok := rdr.Schema().Metadata().GetValue("BIGQUERY:job_creation_reason")
+	suite.True(ok)
+	suite.T().Log("job creation reason:", reason)
+	suite.NotEmpty(reason)
+
+	expectedSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "tid", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+		{Name: "PT", Type: &arrow.TimestampType{Unit: arrow.Microsecond, TimeZone: "UTC"}, Nullable: true},
+	}, nil)
+
+	suite.EqualValues(-1, n)
+	suite.Truef(expectedSchema.Equal(rdr.Schema()), "expected: %s\ngot: %s", expectedSchema, rdr.Schema())
+	nrows := 0
+	for rdr.Next() {
+		suite.Truef(expectedSchema.Equal(rdr.RecordBatch().Schema()), "expected: %s\ngot: %s", expectedSchema, rdr.Schema())
+		nrows += int(rdr.RecordBatch().NumRows())
+	}
+	suite.Equal(500000, nrows)
+	suite.Require().NoError(rdr.Err())
+}
+
+func (suite *BigQueryTests) TestQueryOptionInheritance() {
+	for _, tc := range []struct {
+		key, value, expected string
+	}{
+		{driver.OptionQueryResultsFormat, "arrow", driver.ResultsFormatArrow},
+		{driver.OptionQueryResultsFormat, "ARROW", driver.ResultsFormatArrow},
+		{driver.OptionQueryJobCreationMode, "optional", driver.JobCreationModeOptional},
+		{driver.OptionQueryJobCreationMode, "JOB_CREATION_OPTIONAL", driver.JobCreationModeOptional},
+		{driver.OptionQueryArrowSerializationOptionsBufferCompression, "LZ4_FRAME", driver.ResultsCompressionLz4},
+	} {
+		suite.Run(tc.key, func() {
+			opts := suite.Quirks.DatabaseOptions()
+			opts[tc.key] = tc.value
+			db, err := suite.driver.NewDatabaseWithContext(suite.ctx, opts)
+			suite.Require().NoError(err)
+			defer testutil.CheckedCloseWithContext(suite.T(), db, suite.ctx)
+
+			val, err := db.(adbc.GetSetOptionsWithContext).GetOption(suite.ctx, tc.key)
+			suite.Require().NoError(err)
+			suite.Equal(tc.expected, val)
+
+			conn, err := db.Open(suite.ctx)
+			suite.Require().NoError(err)
+			defer testutil.CheckedCloseWithContext(suite.T(), conn, suite.ctx)
+			val, err = conn.(adbc.GetSetOptionsWithContext).GetOption(suite.ctx, tc.key)
+			suite.Require().NoError(err)
+			suite.Equal(tc.expected, val)
+
+			stmt, err := conn.NewStatement(suite.ctx)
+			suite.Require().NoError(err)
+			defer testutil.CheckedCloseWithContext(suite.T(), stmt, suite.ctx)
+			val, err = stmt.(adbc.GetSetOptionsWithContext).GetOption(suite.ctx, tc.key)
+			suite.Require().NoError(err)
+			suite.Equal(tc.expected, val)
+		})
+	}
+}
+
+func (suite *BigQueryTests) TestRowsAffectedJobMode() {
+	type query struct {
+		sql        string
+		affected   int64
+		fallback   bool
+		hasResults bool
+	}
+	for _, jobMode := range []string{"required", "optional"} {
+		tableName := fmt.Sprintf("test_rows_affected_%s", jobMode)
+		for i, query := range []query{
+			{sql: fmt.Sprintf("DROP TABLE IF EXISTS %s", tableName), affected: 0, fallback: true},
+			{sql: fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (id INT64)", tableName), affected: 0, fallback: true},
+			{sql: fmt.Sprintf("INSERT INTO %s (id) VALUES (1), (2), (3)", tableName), affected: 3, fallback: true},
+			{sql: fmt.Sprintf("SELECT * FROM %s", tableName), affected: 3, hasResults: true},
+			{sql: fmt.Sprintf("UPDATE %s SET id = id + 1 WHERE id < 3", tableName), affected: 2, fallback: true},
+			{sql: fmt.Sprintf("DELETE FROM %s WHERE id > 2", tableName), affected: 2, fallback: true},
+			// SCRIPT type
+			// use nonexistent tables to try to avoid rate limit issues
+			{sql: fmt.Sprintf("DROP TABLE IF EXISTS %s_foobaz; DROP TABLE IF EXISTS %s_foobar", tableName, tableName), affected: 0, fallback: true},
+			{sql: "SELECT 1; SELECT 2", affected: 1, fallback: true, hasResults: true},
+		} {
+			suite.Run(fmt.Sprintf("%s_%d_%s", jobMode, i, query.sql), func() {
+				ctx := context.Background()
+				stmt, err := suite.cnxn.NewStatement(ctx)
+				suite.Require().NoError(err)
+				defer testutil.CheckedCloseWithContext(suite.T(), stmt, ctx)
+
+				suite.Require().NoError(suite.stmt.SetSqlQuery(ctx, query.sql))
+				suite.Require().NoError(suite.stmt.SetOption(ctx, "bigquery.query.job_creation_mode", jobMode))
+				rdr, n, err := suite.stmt.ExecuteQuery(ctx)
+				suite.Require().NoError(err)
+				defer rdr.Release()
+
+				if jobMode == "optional" {
+					reason, ok := rdr.Schema().Metadata().GetValue("BIGQUERY:job_creation_reason")
+					if query.fallback {
+						suite.True(ok)
+					} else {
+						suite.Falsef(ok, "expected no job creation reason, got: %s", reason)
+					}
+				}
+
+				if jobMode == "optional" && query.hasResults && query.fallback {
+					// When we fall back to reading the default stream, the driver has no row count info
+					suite.EqualValues(-1, n)
+				} else {
+					suite.EqualValues(query.affected, n)
+				}
+
+				numRows := int64(0)
+				for rdr.Next() {
+					batch := rdr.RecordBatch()
+					numRows += batch.NumRows()
+				}
+				suite.Require().NoError(rdr.Err())
+				if query.hasResults {
+					suite.EqualValues(query.affected, numRows)
+				} else {
+					suite.EqualValues(0, numRows)
+				}
+			})
+		}
+	}
+}
+
 func (suite *BigQueryTests) TestMetadataGetObjectsColumnsXdbc() {
 
 	suite.Require().NoError(suite.Quirks.DropTable(suite.cnxn, "bulk_ingest"))
@@ -1610,6 +2084,7 @@ func TestAuthTypeConsolidation(t *testing.T) {
 		driver.OptionValueAuthTypeJSONCredentialFile,
 		driver.OptionValueAuthTypeJSONCredentialString,
 		driver.OptionValueAuthTypeUserAuthentication,
+		driver.OptionValueAuthTypeAccessToken,
 		driver.OptionValueAuthTypeAppDefaultCredentials,
 	}
 
@@ -1631,6 +2106,7 @@ func TestAuthTypeConsolidation(t *testing.T) {
 
 type BigQueryTestSuite struct {
 	suite.Suite
+
 	project string
 	dataset string
 	mem     *memory.CheckedAllocator
@@ -1681,6 +2157,37 @@ func (s *BigQueryTestSuite) TearDownSuite() {
 	s.mem.AssertSize(s.T(), 0)
 }
 
+func TestInvalidURIDoesNotExposeSecrets(t *testing.T) {
+	const password = "private-password-sentinel"
+	const token = "private-token-sentinel"
+	for _, tc := range []struct {
+		name, uri, diagnostic string
+		forbidden             []string
+	}{
+		{"escape", "bigquery://user:" + password + "@localhost/project%zz?token=" + token, "invalid URL escape", nil},
+		{"port", "bigquery://user:" + password + "@localhost:bad/project?token=" + token, "invalid port", nil},
+		{"missing userinfo separator and host", "bigquery://user:" + password + "/project?token=" + token, "invalid port", nil},
+		{"auth credentials file escape", "bigquery://localhost/project?OAuthType=1&AuthCredentials=/path/%ZZ/" + token, "invalid BigQuery URI query format: invalid URL escape", []string{"%ZZ"}},
+		{"auth credentials json escape", "bigquery://localhost/project?OAuthType=2&AuthCredentials=%7B%22k%22:%22%9G" + token + "%22%7D", "invalid BigQuery URI query format: invalid URL escape", []string{"%9G"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			drv := driver.NewDriver(memory.DefaultAllocator)
+			_, err := drv.NewDatabaseWithContext(context.Background(), map[string]string{adbc.OptionKeyURI: tc.uri})
+			require.Error(t, err)
+			assert.NotContains(t, err.Error(), password)
+			assert.NotContains(t, err.Error(), token)
+			assert.NotContains(t, err.Error(), tc.uri)
+			for _, s := range tc.forbidden {
+				assert.NotContains(t, err.Error(), s)
+			}
+			assert.Contains(t, err.Error(), tc.diagnostic)
+			var adbcErr adbc.Error
+			require.ErrorAs(t, err, &adbcErr)
+			assert.Equal(t, adbc.StatusInvalidArgument, adbcErr.Code)
+		})
+	}
+}
+
 func TestBigQueryURIParsing(t *testing.T) {
 	tests := []struct {
 		name                         string
@@ -1724,6 +2231,13 @@ func TestBigQueryURIParsing(t *testing.T) {
 			expectedCredentials: "/path/to/key.json",
 		},
 		{
+			name:                "service account json file with encoded percent and plus",
+			uri:                 "bigquery:///my-project-123?OAuthType=1&AuthCredentials=/path/keys%2Bbackup/%25ZZ.json",
+			expectedProjectID:   "my-project-123",
+			expectedAuthType:    driver.OptionValueAuthTypeJSONCredentialFile,
+			expectedCredentials: "/path/keys+backup/%ZZ.json",
+		},
+		{
 			name:                "service account with dataset",
 			uri:                 "bigquery:///my-project-123?OAuthType=1&AuthCredentials=/path/to/key.json&DatasetId=prod",
 			expectedProjectID:   "my-project-123",
@@ -1737,6 +2251,13 @@ func TestBigQueryURIParsing(t *testing.T) {
 			expectedProjectID:   "my-project-123",
 			expectedAuthType:    driver.OptionValueAuthTypeJSONCredentialString,
 			expectedCredentials: `{"type":"service_account"}`,
+		},
+		{
+			name:                "service account json string with encoded percent and plus",
+			uri:                 "bigquery:///my-project-123?OAuthType=2&AuthCredentials=%7B%22type%22%3A%22service_account%22%2C%22private_key%22%3A%22a%2Bb%25ZZ%2Fc%3D%3D%22%7D",
+			expectedProjectID:   "my-project-123",
+			expectedAuthType:    driver.OptionValueAuthTypeJSONCredentialString,
+			expectedCredentials: `{"type":"service_account","private_key":"a+b%ZZ/c=="}`,
 		},
 		{
 			name:                 "user oauth authentication",
@@ -2118,6 +2639,30 @@ func (suite *BigQueryTests) TestGetStatistics() {
 	// ensuring consistent results despite INFORMATION_SCHEMA caching
 }
 
+func (suite *BigQueryTests) TestGetStatisticsHiddenDataset() {
+	// INFORMATION_SCHEMA is not supported for hidden datasets; return an empty result but do not blow up
+	suite.Require().NoError(suite.stmt.SetSqlQuery(suite.ctx, `
+		CREATE SCHEMA IF NOT EXISTS _hidden_test;
+	`))
+	_, err := suite.stmt.ExecuteUpdate(suite.ctx)
+	suite.Require().NoError(err)
+
+	suite.Require().NoError(suite.stmt.SetSqlQuery(suite.ctx, `
+		CREATE TABLE IF NOT EXISTS _hidden_test.statistics_test (
+			id INT64
+		);
+	`))
+	_, err = suite.stmt.ExecuteUpdate(suite.ctx)
+	suite.Require().NoError(err)
+
+	rdr, err := suite.cnxn.(adbc.ConnectionGetStatisticsWithContext).GetStatistics(suite.ctx, new(suite.Quirks.Catalog()), new("_hidden_test"), new("statistics_test"), false)
+	suite.Require().NoError(err)
+	defer rdr.Release()
+	for rdr.Next() {
+	}
+	suite.NoError(rdr.Err())
+}
+
 func (suite *BigQueryTests) TestGetStatisticNames() {
 	statsCnxn, ok := suite.cnxn.(adbc.ConnectionGetStatistics)
 	suite.Require().True(ok, "BigQuery must implement ConnectionGetStatistics")
@@ -2163,6 +2708,7 @@ func (suite *BigQueryTests) TestOldOptionNames() {
 		{k: "adbc.bigquery.sql.query.default_dataset_id", v: "foobar"},
 		{k: "adbc.bigquery.sql.query.default_project_id", v: "foobar"},
 		{k: "adbc.bigquery.sql.query.destination_table", v: "foobar", a: new(fmt.Sprintf("%s.%s.foobar", suite.Quirks.catalogName, suite.Quirks.schemaName))},
+		{k: "adbc.bigquery.sql.query.destination_table", v: "proj.cat.ns.foobar", a: new("proj.cat.ns.foobar")},
 		{k: "adbc.bigquery.sql.query.parameter_mode", v: "adbc.bigquery.sql.query.parameter_mode_named", a: new("named")},
 		{k: "adbc.bigquery.sql.query.parameter_mode", v: "adbc.bigquery.sql.query.parameter_mode_positional", a: new("positional")},
 		{k: "adbc.bigquery.sql.query.create_disposition", v: "CREATE_IF_NEEDED"},
@@ -2203,10 +2749,7 @@ func (suite *BigQueryTests) TestOldOptionNames() {
 
 	for _, o := range []opt{
 		{k: "adbc.bigquery.sql.auth_type", v: "adbc.bigquery.sql.auth_type.anonymous", a: new("anonymous")},
-		{k: "adbc.bigquery.sql.auth_credentials", v: "credentials"},
 		{k: "adbc.bigquery.sql.auth.client_id", v: "client"},
-		{k: "adbc.bigquery.sql.auth.client_secret", v: "secret"},
-		{k: "adbc.bigquery.sql.auth.refresh_token", v: "token"},
 		{k: "adbc.bigquery.sql.auth.quota_project", v: "quota"},
 		{k: "adbc.bigquery.sql.impersonate.lifetime", v: "1800s", a: new("30m0s")},
 	} {
@@ -2223,6 +2766,20 @@ func (suite *BigQueryTests) TestOldOptionNames() {
 	}
 
 	for _, o := range []opt{
+		{k: "adbc.bigquery.sql.auth_credentials", v: "credentials"},
+		{k: "adbc.bigquery.sql.auth.client_secret", v: "secret"},
+		{k: "adbc.bigquery.sql.auth.refresh_token", v: "token"},
+	} {
+		suite.Run("connection/writeonly/"+o.k, func() {
+			suite.NoError(cnxnGS.SetOption(ctx, o.k, o.v))
+			_, err := cnxnGS.GetOption(ctx, o.k)
+			var adbcErr adbc.Error
+			suite.Require().ErrorAs(err, &adbcErr)
+			suite.Equal(adbc.StatusNotFound, adbcErr.Code)
+		})
+	}
+
+	for _, o := range []opt{
 		{k: "adbc.bigquery.sql.project_id", a: new(suite.Quirks.catalogName)},
 		{k: "adbc.bigquery.sql.dataset_id", a: new(suite.Quirks.schemaName)},
 	} {
@@ -2230,6 +2787,10 @@ func (suite *BigQueryTests) TestOldOptionNames() {
 			v, err := cnxnGS.GetOption(ctx, o.k)
 			suite.NoError(err)
 			suite.Equal(*o.a, v)
+
+			stmtVal, err := stmtGS.GetOption(ctx, o.k)
+			suite.NoError(err)
+			suite.Equal(*o.a, stmtVal)
 		})
 	}
 
@@ -2240,10 +2801,7 @@ func (suite *BigQueryTests) TestOldOptionNames() {
 
 	for _, o := range []opt{
 		{k: "adbc.bigquery.sql.auth_type", v: "adbc.bigquery.sql.auth_type.anonymous", a: new("anonymous")},
-		{k: "adbc.bigquery.sql.auth_credentials", v: "credentials"},
 		{k: "adbc.bigquery.sql.auth.client_id", v: "client"},
-		{k: "adbc.bigquery.sql.auth.client_secret", v: "secret"},
-		{k: "adbc.bigquery.sql.auth.refresh_token", v: "token"},
 		{k: "adbc.bigquery.sql.auth.quota_project", v: "quota"},
 		{k: "adbc.bigquery.sql.location", v: "US"},
 		{k: "adbc.bigquery.sql.project_id", v: "project"},
@@ -2262,6 +2820,194 @@ func (suite *BigQueryTests) TestOldOptionNames() {
 			}
 			suite.Equal(expected, v)
 		})
+	}
+
+	for _, o := range []opt{
+		{k: "adbc.bigquery.sql.auth_credentials", v: "credentials"},
+		{k: "adbc.bigquery.sql.auth.client_secret", v: "secret"},
+		{k: "adbc.bigquery.sql.auth.refresh_token", v: "token"},
+	} {
+		suite.Run("database/writeonly/"+o.k, func() {
+			suite.NoError(dbGS.SetOption(ctx, o.k, o.v))
+			_, err := dbGS.GetOption(ctx, o.k)
+			var adbcErr adbc.Error
+			suite.Require().ErrorAs(err, &adbcErr)
+			suite.Equal(adbc.StatusNotFound, adbcErr.Code)
+		})
+	}
+}
+
+func (suite *BigQueryTests) TestUserJob403() {
+	// Create an anonymous dataset implicitly by running a query, then try
+	// to list tables from another user - this generates a 403 but this
+	// should not cause the whole operation to error
+	targetPrincipal, ok := os.LookupEnv("BIGQUERY_IMPERSONATE_TARGET_PRINCIPAL")
+	if !ok || targetPrincipal == "" {
+		suite.T().Skip("BIGQUERY_IMPERSONATE_TARGET_PRINCIPAL not set, skipping impersonation test")
+	}
+
+	suite.Require().NoError(suite.stmt.SetSqlQuery(suite.ctx, "SELECT 42"))
+	rdr, _, err := suite.stmt.ExecuteQuery(suite.ctx)
+	suite.Require().NoError(err)
+	defer rdr.Release()
+
+	ctx := context.Background()
+	options := maps.Clone(suite.Quirks.DatabaseOptions())
+	options["bigquery.auth.credentials_type"] = "impersonated_service_account"
+	options["bigquery.impersonate.target_principal"] = targetPrincipal
+	options["bigquery.impersonate.scopes"] = "https://www.googleapis.com/auth/cloud-platform"
+
+	db, err := suite.driver.NewDatabaseWithContext(ctx, options)
+	suite.Require().NoError(err)
+	defer testutil.CheckedCloseWithContext(suite.T(), db, context.Background())
+
+	handler := slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
+		AddSource: true,
+		Level:     slog.LevelDebug,
+	})
+	logger := slog.New(handler)
+	db.(adbc.DatabaseLogging).SetLogger(logger)
+
+	cnxn, err := db.Open(ctx)
+	suite.Require().NoError(err)
+	defer testutil.CheckedCloseWithContext(suite.T(), cnxn, context.Background())
+
+	obj, err := cnxn.GetObjects(ctx, adbc.ObjectDepthTables, &suite.Quirks.catalogName, nil, nil, nil, nil)
+	suite.Require().NoError(err)
+	defer obj.Release()
+	for obj.Next() {
+	}
+	suite.NoError(obj.Err())
+}
+
+// GetObjects lists the tables of cached query results and of a user's hidden
+// datasets, unless the skip options leave them out.
+func (suite *BigQueryTests) TestMetadataGetObjectsSkipOptions() {
+	ctx := suite.ctx
+	client := suite.Quirks.client
+	schema := bigquery.Schema{{Name: "id", Type: bigquery.IntegerFieldType}}
+
+	suite.Require().NoError(client.Dataset(suite.Quirks.schemaName).Table("skip_options").Create(ctx, &bigquery.TableMetadata{Schema: schema}))
+	userTable := suite.Quirks.schemaName + ".skip_options"
+
+	// A user's hidden dataset, with a table named like a query result table.
+	hidden := "_" + suite.Quirks.schemaName
+	suite.Require().NoError(client.Dataset(hidden).Create(ctx, nil))
+	defer func() {
+		suite.NoError(client.Dataset(hidden).DeleteWithContents(context.Background()))
+	}()
+	suite.Require().NoError(client.Dataset(hidden).Table("anon_kept").Create(ctx, &bigquery.TableMetadata{Schema: schema}))
+	hiddenTable := hidden + ".anon_kept"
+
+	// BigQuery caches a query's result in a table of a hidden dataset.
+	job, err := client.Query("SELECT 42").Run(ctx)
+	suite.Require().NoError(err)
+	status, err := job.Wait(ctx)
+	suite.Require().NoError(err)
+	suite.Require().NoError(status.Err())
+	config, err := job.Config()
+	suite.Require().NoError(err)
+	result := config.(*bigquery.QueryConfig).Dst
+	suite.Require().NotNil(result, "the query has no destination table")
+	suite.Require().Regexp(`^_[0-9a-f]{40}$`, result.DatasetID)
+	suite.Require().True(strings.HasPrefix(result.TableID, "anon"), "query result table %s", result.TableID)
+	resultTable := result.DatasetID + "." + result.TableID
+
+	for _, tc := range []struct {
+		option string
+		want   []string
+	}{
+		{"", []string{userTable, hiddenTable, resultTable}},
+		{driver.OptionSkipQueryResultTables, []string{userTable, hiddenTable}},
+		{driver.OptionSkipHiddenDatasets, []string{userTable}},
+	} {
+		suite.Run(tc.option, func() {
+			options := maps.Clone(suite.Quirks.DatabaseOptions())
+			if tc.option != "" {
+				options[tc.option] = adbc.OptionValueEnabled
+			}
+			db, err := suite.driver.NewDatabaseWithContext(ctx, options)
+			suite.Require().NoError(err)
+			defer testutil.CheckedCloseWithContext(suite.T(), db, context.Background())
+			cnxn, err := db.Open(ctx)
+			suite.Require().NoError(err)
+			defer testutil.CheckedCloseWithContext(suite.T(), cnxn, context.Background())
+
+			var got []string
+			for _, ref := range []*bigquery.Table{
+				client.Dataset(suite.Quirks.schemaName).Table("skip_options"),
+				client.Dataset(hidden).Table("anon_kept"),
+				result,
+			} {
+				got = append(got, suite.listedTables(cnxn, ref.DatasetID, ref.TableID)...)
+			}
+			suite.Equal(tc.want, got)
+		})
+	}
+}
+
+// listedTables returns "dataset.table" for each table GetObjects lists in
+// the given dataset with the given name. "_" in either name is a wildcard
+// to GetObjects, so other names it matches are left out.
+func (suite *BigQueryTests) listedTables(cnxn adbc.ConnectionWithContext, dataset string, table string) []string {
+	rdr, err := cnxn.GetObjects(suite.ctx, adbc.ObjectDepthTables, &suite.Quirks.catalogName, &dataset, &table, nil, nil)
+	suite.Require().NoError(err)
+	defer rdr.Release()
+
+	var got []string
+	for rdr.Next() {
+		rec := rdr.RecordBatch()
+		schemasList := rec.Column(1).(*array.List)
+		schemas := schemasList.ListValues().(*array.Struct)
+		schemaNames := schemas.Field(0).(*array.String)
+		tablesList := schemas.Field(1).(*array.List)
+		tableNames := tablesList.ListValues().(*array.Struct).Field(0).(*array.String)
+		for row := range int(rec.NumRows()) {
+			schemaStart, schemaEnd := schemasList.ValueOffsets(row)
+			for s := int(schemaStart); s < int(schemaEnd); s++ {
+				tableStart, tableEnd := tablesList.ValueOffsets(s)
+				for t := int(tableStart); t < int(tableEnd); t++ {
+					if schemaNames.Value(s) == dataset && tableNames.Value(t) == table {
+						got = append(got, dataset+"."+table)
+					}
+				}
+			}
+		}
+	}
+	suite.Require().NoError(rdr.Err())
+	return got
+}
+
+func (suite *BigQueryTests) TestCleanUpOldDatasets() {
+	// Best-effort clean up of old datasets
+	ctx := context.Background()
+	datasets := suite.Quirks.client.Datasets(ctx)
+	for {
+		ds, err := datasets.Next()
+		if err == iterator.Done {
+			break
+		} else if err != nil {
+			suite.T().Logf("Error listing datasets: %v", err)
+			break
+		}
+
+		if !strings.HasPrefix(ds.DatasetID, "ADBC_TESTING_") {
+			continue
+		}
+
+		meta, err := ds.Metadata(ctx)
+		if err != nil {
+			suite.T().Logf("Error getting metadata for dataset %s: %v", ds.DatasetID, err)
+			continue
+		}
+
+		if meta.CreationTime.Before(time.Now().Add(-24 * time.Hour)) {
+			suite.T().Logf("Deleting old test dataset: %s", ds.DatasetID)
+			err = ds.DeleteWithContents(ctx)
+			if err != nil {
+				suite.T().Logf("Error deleting dataset %s: %v", ds.DatasetID, err)
+			}
+		}
 	}
 }
 
@@ -2298,4 +3044,210 @@ func TestOldOptionNamesURI(t *testing.T) {
 	} {
 		assert.NotContains(t, params, oldKey)
 	}
+}
+
+// BigQueryImpersonatedTests runs tests that impersonate a service account
+// which doesn't have readSessionUser.
+type BigQueryImpersonatedTests struct {
+	suite.Suite
+
+	Quirks *BigQueryQuirks
+
+	ctx    context.Context
+	driver driverbase.DriverWithContext
+	db     adbc.DatabaseWithContext
+	cnxn   adbc.ConnectionWithContext
+	stmt   adbc.StatementWithContext
+}
+
+func (suite *BigQueryImpersonatedTests) SetupTest() {
+	// Ensure we return a proper error when we try to create a read
+	// session without the permission.
+	targetPrincipal, ok := os.LookupEnv("BIGQUERY_IMPERSONATE_TARGET_PRINCIPAL")
+	if !ok || targetPrincipal == "" {
+		suite.T().Skip("BIGQUERY_IMPERSONATE_TARGET_PRINCIPAL not set, skipping impersonation test")
+	}
+
+	options := maps.Clone(suite.Quirks.DatabaseOptions())
+	options["bigquery.auth.credentials_type"] = "impersonated_service_account"
+	options["bigquery.impersonate.target_principal"] = targetPrincipal
+	options["bigquery.impersonate.scopes"] = "https://www.googleapis.com/auth/cloud-platform"
+
+	var err error
+	suite.ctx = context.Background()
+	suite.driver = suite.Quirks.SetupDriver(suite.T())
+	suite.db, err = suite.driver.NewDatabaseWithContext(suite.ctx, options)
+	suite.NoError(err)
+
+	handler := slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
+		AddSource: true,
+		Level:     slog.LevelDebug,
+	})
+	logger := slog.New(handler)
+	suite.db.(adbc.DatabaseLogging).SetLogger(logger)
+
+	suite.cnxn, err = suite.db.Open(suite.ctx)
+	suite.NoError(err)
+	suite.stmt, err = suite.cnxn.NewStatement(suite.ctx)
+	suite.NoError(err)
+}
+
+func (suite *BigQueryImpersonatedTests) TearDownTest() {
+	if suite.stmt != nil {
+		suite.NoError(suite.stmt.Close(suite.ctx))
+	}
+	if suite.cnxn != nil {
+		suite.NoError(suite.cnxn.Close(suite.ctx))
+	}
+	suite.Quirks.TearDownDriver(suite.T(), suite.driver)
+	suite.cnxn = nil
+	if suite.db != nil {
+		suite.NoError(suite.db.Close(suite.ctx))
+	}
+	suite.db = nil
+	suite.driver = nil
+}
+
+func (suite *BigQueryImpersonatedTests) TestImpersonation() {
+	// will fail as this service account doesn't have permissions
+	suite.Require().NoError(suite.stmt.SetSqlQuery(suite.ctx, "SELECT 42"))
+	_, _, err := suite.stmt.ExecuteQuery(suite.ctx)
+	suite.ErrorContains(err, "Could not read Arrow query results: (PermissionDenied) request failed: the user does not have 'bigquery.readsessions.create' permission")
+	suite.ErrorContains(err, "Arrow reader requires roles/bigquery.readSessionUser, see https://github.com/apache/arrow-adbc/issues/3282")
+}
+
+func (suite *BigQueryImpersonatedTests) TestJobCreationOptionalNoReadSessionUser() {
+	suite.Require().NoError(suite.stmt.SetSqlQuery(suite.ctx, "SELECT 42 AS THEANSWER"))
+	suite.Require().NoError(suite.stmt.SetOption(suite.ctx, "bigquery.query.job_creation_mode", "optional"))
+	rdr, n, err := suite.stmt.ExecuteQuery(suite.ctx)
+	suite.Require().NoError(err)
+	defer rdr.Release()
+
+	suite.Equal(-1, rdr.Schema().Metadata().FindKey("BIGQUERY:job_creation_reason"))
+
+	suite.EqualValues(1, n)
+	suite.True(rdr.Next())
+	result := rdr.RecordBatch()
+
+	expectedSchema := arrow.NewSchema([]arrow.Field{
+		{
+			Name: "THEANSWER", Type: arrow.PrimitiveTypes.Int64,
+			Nullable: true,
+		},
+	}, nil)
+	expected := testutil.RecordFromJSON(suite.T(), suite.Quirks.Alloc(), expectedSchema, `[{"THEANSWER": 42}]`)
+	defer expected.Release()
+	suite.Truef(array.RecordEqual(expected, result), "expected: %s\ngot: %s", expected, result)
+	suite.False(rdr.Next())
+	suite.Require().NoError(rdr.Err())
+}
+
+func (suite *BigQueryImpersonatedTests) TestJobCreationOptionalNoReadSessionUserFallback() {
+	// The fallback uses a read stream, which we have been informed should not require readSessionUser - make sure it actually works
+	suite.Require().NoError(suite.stmt.SetSqlQuery(suite.ctx, "SELECT * FROM `bigquery-public-data`.google_books_ngrams_2020.eng_fiction_1 LIMIT 5000"))
+	suite.Require().NoError(suite.stmt.SetOption(suite.ctx, "bigquery.query.job_creation_mode", "optional"))
+	rdr, n, err := suite.stmt.ExecuteQuery(suite.ctx)
+	suite.Require().NoError(err)
+	defer rdr.Release()
+
+	expectedSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "term", Type: arrow.BinaryTypes.String, Nullable: true},
+		{Name: "term_frequency", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+		{Name: "document_frequency", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+		{Name: "tokens", Type: arrow.ListOf(arrow.BinaryTypes.String), Nullable: false},
+		{Name: "has_tag", Type: arrow.FixedWidthTypes.Boolean, Nullable: true},
+		{Name: "years", Type: arrow.ListOf(arrow.StructOf([]arrow.Field{
+			{Name: "year", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+			{Name: "term_frequency", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+			{Name: "document_frequency", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+		}...)), Nullable: false},
+	}, nil)
+
+	reason, ok := rdr.Schema().Metadata().GetValue("BIGQUERY:job_creation_reason")
+	suite.True(ok)
+	suite.T().Log("job creation reason:", reason)
+	suite.NotEmpty(reason)
+
+	// We don't know how many rows are in the stream when we fall back
+	suite.EqualValues(-1, n)
+	nrows := 0
+	for rdr.Next() {
+		suite.Truef(expectedSchema.Equal(rdr.RecordBatch().Schema()), "expected: %s\ngot: %s", expectedSchema, rdr.Schema())
+		nrows += int(rdr.RecordBatch().NumRows())
+	}
+	suite.Equal(5000, nrows)
+	suite.Require().NoError(rdr.Err())
+}
+
+func (suite *BigQueryTests) TestPartitionsSchemaAndRows() {
+	const rowCount = 10000
+	query := `SELECT i, JSON '{"value":1}' AS json_value,
+		ST_GEOGPOINT(1, 2) AS geography_value,
+		STRUCT(JSON '{"value":1}' AS json_value,
+			[ST_GEOGPOINT(1, 2)] AS geography_values) AS nested_value,
+		[JSON '{"value":1}'] AS json_values
+		FROM UNNEST(GENERATE_ARRAY(1, 10000)) AS i`
+	suite.Require().NoError(suite.stmt.SetSqlQuery(suite.ctx, query))
+	options := suite.stmt.(adbc.GetSetOptionsWithContext)
+	suite.Require().NoError(options.SetOptionInt(suite.ctx, driver.OptionQueryPartitionsMaxStreams, 2))
+	suite.Require().NoError(options.SetOptionInt(suite.ctx, driver.OptionQueryPartitionsTargetRowsPerStream, rowCount/2))
+	schema, partitions, rows, err := suite.stmt.ExecutePartitions(suite.ctx)
+	suite.Require().NoError(err)
+	suite.EqualValues(rowCount, rows)
+	suite.Require().NotEmpty(partitions.PartitionIDs)
+	suite.LessOrEqual(partitions.NumPartitions, uint64(2))
+	suite.EqualValues(len(partitions.PartitionIDs), partitions.NumPartitions)
+
+	jsonExtension := schema.Field(1).Type.(arrow.ExtensionType).ExtensionName()
+	suite.Equal("arrow.json", jsonExtension)
+	geoExtension, _ := schema.Field(2).Metadata.GetValue("ARROW:extension:name")
+	suite.Equal("geoarrow.wkt", geoExtension)
+	nested := schema.Field(3).Type.(*arrow.StructType)
+	nestedJSON := nested.Field(0).Type.(arrow.ExtensionType).ExtensionName()
+	suite.Equal("arrow.json", nestedJSON)
+	nestedGeo, _ := nested.Field(1).Type.(*arrow.ListType).ElemField().Metadata.GetValue("ARROW:extension:name")
+	suite.Equal("geoarrow.wkt", nestedGeo)
+	listJSON := schema.Field(4).Type.(*arrow.ListType).Elem().(arrow.ExtensionType).ExtensionName()
+	suite.Equal("arrow.json", listJSON)
+
+	other, err := suite.db.Open(suite.ctx)
+	suite.Require().NoError(err)
+	defer testutil.CheckedCloseWithContext(suite.T(), other, suite.ctx)
+	seen := make(map[int64]bool, rowCount)
+	for _, partition := range partitions.PartitionIDs {
+		rdr, err := other.ReadPartition(suite.ctx, partition)
+		suite.Require().NoError(err)
+		func() {
+			defer rdr.Release()
+			for rdr.Next() {
+				record := rdr.RecordBatch()
+				ids := record.Column(0).(*array.Int64)
+				for i := range int(record.NumRows()) {
+					id := ids.Value(i)
+					suite.False(seen[id], "duplicate row %d", id)
+					seen[id] = true
+					suite.Equal(`{"value":1}`, record.Column(1).ValueStr(i))
+					suite.Equal("POINT(1 2)", record.Column(2).(*array.String).Value(i))
+				}
+			}
+			suite.NoError(rdr.Err())
+		}()
+	}
+	suite.Len(seen, rowCount)
+	for i := int64(1); i <= rowCount; i++ {
+		suite.True(seen[i], "missing row %d", i)
+	}
+}
+
+func (suite *BigQueryTests) TestPartitionsEmpty() {
+	suite.Require().NoError(suite.stmt.SetSqlQuery(suite.ctx, "SELECT i FROM UNNEST(ARRAY<INT64>[]) AS i"))
+	schema, partitions, rows, err := suite.stmt.ExecutePartitions(suite.ctx)
+	suite.Require().NoError(err)
+	suite.Zero(rows)
+	suite.Require().NotNil(schema)
+	suite.Require().Equal(1, schema.NumFields())
+	suite.Equal("i", schema.Field(0).Name)
+	suite.Equal(arrow.PrimitiveTypes.Int64, schema.Field(0).Type)
+	suite.Zero(partitions.NumPartitions)
+	suite.Empty(partitions.PartitionIDs)
 }

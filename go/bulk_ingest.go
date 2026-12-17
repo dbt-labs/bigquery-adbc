@@ -15,6 +15,7 @@
 package bigquery
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -29,53 +30,6 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/google/uuid"
 )
-
-// bigQueryFieldTypeFromMetadata maps Arrow types stashed in IPC metadata
-// (BIGQUERY:type) to BigQuery types. These do not align 1:1 with the
-// Standard SQL type names — see google-cloud-go/bigquery/schema.go.
-func bigQueryFieldTypeFromMetadata(v string) (bigquery.FieldType, bool) {
-	// Trim parameter suffixes: e.g. NUMERIC(38,9) or ARRAY<INT64>.
-	t := strings.ToUpper(strings.TrimSpace(v))
-	if idx := strings.IndexAny(t, "<("); idx >= 0 {
-		t = t[:idx]
-	}
-
-	switch t {
-	case "STRING":
-		return bigquery.StringFieldType, true
-	case "BYTES":
-		return bigquery.BytesFieldType, true
-	case "INTEGER", "INT64":
-		return bigquery.IntegerFieldType, true
-	case "FLOAT", "FLOAT64":
-		return bigquery.FloatFieldType, true
-	case "BOOL", "BOOLEAN":
-		return bigquery.BooleanFieldType, true
-	case "TIMESTAMP":
-		return bigquery.TimestampFieldType, true
-	case "DATE":
-		return bigquery.DateFieldType, true
-	case "TIME":
-		return bigquery.TimeFieldType, true
-	case "DATETIME":
-		return bigquery.DateTimeFieldType, true
-	case "NUMERIC", "DECIMAL":
-		return bigquery.NumericFieldType, true
-	case "BIGNUMERIC", "BIGDECIMAL":
-		return bigquery.BigNumericFieldType, true
-	case "GEOGRAPHY":
-		return bigquery.GeographyFieldType, true
-	case "INTERVAL":
-		return bigquery.IntervalFieldType, true
-	case "JSON":
-		return bigquery.JSONFieldType, true
-	case "ARRAY", "RECORD", "STRUCT":
-		// composite; the caller must derive from the Arrow field type.
-		return "", false
-	default:
-		return bigquery.StringFieldType, true
-	}
-}
 
 type bigqueryBulkIngestSink struct {
 	f    *os.File
@@ -111,8 +65,10 @@ type bigqueryBulkIngestImpl struct {
 	options     driverbase.BulkIngestOptions
 	queryConfig bigquery.QueryConfig
 	client      *bigquery.Client
+	statement   *statement
 
 	tmpdir string
+	table  *bigquery.Table
 }
 
 var _ driverbase.BulkIngestImpl = (*bigqueryBulkIngestImpl)(nil)
@@ -120,10 +76,15 @@ var _ driverbase.BulkIngestFileImpl = (*bigqueryBulkIngestImpl)(nil)
 var _ driverbase.BulkIngestInitFinalizeImpl = (*bigqueryBulkIngestImpl)(nil)
 
 func (bi *bigqueryBulkIngestImpl) Init(ctx context.Context) error {
+	table, err := resolveIngestTable(bi.client, &bi.options, bi.queryConfig)
+	if err != nil {
+		return err
+	}
 	tmpdir, err := os.MkdirTemp("", fmt.Sprintf("bq-bulk-%s", bi.options.TableName))
 	if err != nil {
 		return errToAdbcErr(adbc.StatusIO, err, "create temporary directory for bulk ingest")
 	}
+	bi.table = table
 	bi.tmpdir = tmpdir
 	return nil
 }
@@ -149,32 +110,38 @@ func (bi *bigqueryBulkIngestImpl) Copy(ctx context.Context, chunk driverbase.Bul
 	}
 	source.SourceFormat = bigquery.Parquet
 
-	var dataset *bigquery.Dataset
-	if bi.options.CatalogName != "" && bi.options.SchemaName != "" {
-		dataset = bi.client.DatasetInProject(bi.options.CatalogName, bi.options.SchemaName)
-	} else if bi.options.SchemaName != "" {
-		// bulk ingest base will check if the catalog but not the schema is set
-		dataset = bi.client.Dataset(bi.options.SchemaName)
-	} else {
-		dataset = bi.client.Dataset(bi.queryConfig.DefaultDatasetID)
-	}
-	loader := dataset.Table(bi.options.TableName).LoaderFrom(source)
+	loader := bi.table.LoaderFrom(source)
 	// TODO(lidavidm): we could skip the explicit create table; but does
 	// that give us enough control over the schema? Also, we would have to
 	// buffer all the data into one file or buffer all the data into cloud
 	// storage and do a single upload.  That may or may not be preferable
 	// (less parallelism, but BigQuery itself will guarantee atomicity)
 	loader.CreateDisposition = bigquery.CreateNever
+	activeJob, err := bi.statement.beginJob(ctx, bi.client, &loader.JobIDConfig)
+	if err != nil {
+		return err
+	}
+	defer bi.statement.finishJob(ctx, bi.logger, activeJob)
 
 	job, err := loader.Run(ctx)
 	if err != nil {
 		return errToAdbcErr(adbc.StatusIO, err, "run loader")
 	}
+	activeJob.setJob(job)
 	status, err := safeWaitForJob(ctx, bi.logger, job)
 	if err != nil {
 		return err
 	}
+	activeJob.markFinished()
 	if err := status.Err(); err != nil {
+		if bqErr, ok := errors.AsType[*bigquery.Error](err); ok &&
+			bqErr.Reason == "invalid" &&
+			strings.HasPrefix(bqErr.Message, "Provided Schema does not match Table") {
+			return adbc.Error{
+				Code: adbc.StatusAlreadyExists,
+				Msg:  fmt.Sprintf("[bq] Could not load data: %s: %s (%s)", bqErr.Reason, bqErr.Message, bqErr.Location),
+			}
+		}
 		return errToAdbcErr(adbc.StatusIO, err, "load data")
 	}
 	return nil
@@ -195,7 +162,7 @@ func (bi *bigqueryBulkIngestImpl) CreateSink(ctx context.Context, options *drive
 func (bi *bigqueryBulkIngestImpl) CreateTable(ctx context.Context, schema *arrow.Schema, ifTableExists driverbase.BulkIngestTableExistsBehavior, ifTableMissing driverbase.BulkIngestTableMissingBehavior) error {
 	bi.logger.Debug("creating table", "table", bi.options.TableName)
 
-	if err := createTableWithAPI(ctx, bi.client, bi.queryConfig, &bi.options, schema, ifTableExists, ifTableMissing); err != nil {
+	if err := createTableWithAPI(ctx, bi.table, schema, ifTableExists, ifTableMissing); err != nil {
 		bi.logger.Debug("failed to create table", "table", bi.options.TableName, "error", err)
 		return err
 	}
@@ -232,16 +199,6 @@ func arrowFieldToBigQueryField(field arrow.Field) (*bigquery.FieldSchema, error)
 	bqField := &bigquery.FieldSchema{
 		Name:     field.Name,
 		Required: !field.Nullable,
-	}
-
-	// Use IPC metadata to disambiguate BigQuery logical types when Arrow's
-	// physical type alone is not enough (e.g. DATETIME vs TIMESTAMP,
-	// NUMERIC vs BIGNUMERIC precision, JSON strings vs plain STRING).
-	if v, ok := field.Metadata.GetValue("BIGQUERY:type"); ok {
-		if fieldType, ok := bigQueryFieldTypeFromMetadata(v); ok {
-			bqField.Type = fieldType
-			return bqField, nil
-		}
 	}
 
 	switch field.Type.ID() {
@@ -324,27 +281,35 @@ func arrowSchemaToBigQuerySchema(schema *arrow.Schema) (bigquery.Schema, error) 
 	return bqSchema, nil
 }
 
+// resolveIngestTable resolves the target BigQuery table for bulk ingestion:
+//   - catalog: options.CatalogName -> queryConfig.DefaultProjectID -> client.Project()
+//   - schema:  options.SchemaName  -> queryConfig.DefaultDatasetID
+//
+// driverbase.BulkIngestManager.Init rejects specifying CatalogName without SchemaName.
+func resolveIngestTable(
+	client *bigquery.Client,
+	options *driverbase.BulkIngestOptions,
+	queryConfig bigquery.QueryConfig,
+) (*bigquery.Table, error) {
+	catalog := cmp.Or(options.CatalogName, queryConfig.DefaultProjectID, client.Project())
+	schema := cmp.Or(options.SchemaName, queryConfig.DefaultDatasetID)
+	if schema == "" {
+		return nil, adbc.Error{
+			Code: adbc.StatusInvalidState,
+			Msg:  fmt.Sprintf("[bq] must set %s or %s to ingest data", adbc.OptionValueIngestTargetDBSchema, OptionQueryDefaultDatasetID),
+		}
+	}
+	return client.DatasetInProject(catalog, schema).Table(options.TableName), nil
+}
+
 // createTableWithAPI creates or drops a table using the BigQuery Client API.
 func createTableWithAPI(
 	ctx context.Context,
-	client *bigquery.Client,
-	queryConfig bigquery.QueryConfig,
-	options *driverbase.BulkIngestOptions,
+	table *bigquery.Table,
 	schema *arrow.Schema,
 	ifTableExists driverbase.BulkIngestTableExistsBehavior,
 	ifTableMissing driverbase.BulkIngestTableMissingBehavior,
 ) error {
-	// Get table reference
-	var dataset *bigquery.Dataset
-	if options.CatalogName != "" && options.SchemaName != "" {
-		dataset = client.DatasetInProject(options.CatalogName, options.SchemaName)
-	} else if options.SchemaName != "" {
-		dataset = client.Dataset(options.SchemaName)
-	} else {
-		dataset = client.Dataset(queryConfig.DefaultDatasetID)
-	}
-	table := dataset.Table(options.TableName)
-
 	_, err := table.Metadata(ctx)
 	tableExists := err == nil
 
@@ -354,7 +319,7 @@ func createTableWithAPI(
 		case driverbase.BulkIngestTableExistsError:
 			return adbc.Error{
 				Code: adbc.StatusAlreadyExists,
-				Msg:  fmt.Sprintf("[bigquery] table %s already exists", options.TableName),
+				Msg:  fmt.Sprintf("[bigquery] table %s already exists", table.TableID),
 			}
 		case driverbase.BulkIngestTableExistsIgnore:
 			skipCreate = true
@@ -371,7 +336,7 @@ func createTableWithAPI(
 		if !tableExists {
 			return adbc.Error{
 				Code: adbc.StatusNotFound,
-				Msg:  fmt.Sprintf("[bigquery] Not found: Table %s", options.TableName),
+				Msg:  fmt.Sprintf("[bigquery] Not found: Table %s", table.TableID),
 			}
 		}
 	case driverbase.BulkIngestTableMissingCreate:

@@ -58,6 +58,12 @@ namespace AdbcDrivers.BigQuery.Tests
         [JsonPropertyName("audience")]
         public string Audience { get; set; } = string.Empty;
 
+        /// <summary>
+        /// Optional Google service account to impersonate after the token exchange.
+        /// </summary>
+        [JsonPropertyName("serviceAccountImpersonationEmail")]
+        public string ServiceAccountImpersonationEmail { get; set; } = string.Empty;
+
         [JsonPropertyName("billingProjectId")]
         public string? BillingProjectId { get; set; }
 
@@ -147,6 +153,21 @@ namespace AdbcDrivers.BigQuery.Tests
 
         [JsonPropertyName("location")]
         public string? ClientLocation { get; set; }
+
+        [JsonPropertyName("proxyHost")]
+        public string? ProxyHost { get; set; }
+
+        [JsonPropertyName("proxyPort")]
+        public string? ProxyPort { get; set; }
+
+        [JsonPropertyName("proxyProtocol")]
+        public string? ProxyProtocol { get; set; }
+
+        [JsonPropertyName("proxyUser")]
+        public string? ProxyUser { get; set; }
+
+        [JsonPropertyName("proxyPassword")]
+        public string? ProxyPassword { get; set; }
 
         /// <summary>
         /// How structs should be handled by the ADO.NET client for this environment.

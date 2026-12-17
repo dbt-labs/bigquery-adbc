@@ -26,11 +26,13 @@ import (
 	"context"
 	"fmt"
 	"runtime/debug"
+	"slices"
 	"strings"
 
 	"cloud.google.com/go/bigquery"
 	"github.com/adbc-drivers/driverbase-go/driverbase"
 	"github.com/apache/arrow-adbc/go/adbc"
+	"github.com/apache/arrow-go/v18/arrow/flight/flightsql"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 )
 
@@ -45,17 +47,15 @@ const (
 	OptionEndpoint            = "bigquery.endpoint"
 	OptionStorageEndpoint     = "bigquery.storage_endpoint"
 
-	// TODO (harry): migrate the options with prefix "adbc.bigquery.sql" to use the newer format
-	// TODO (harry): add the old option values to optionRemapping map for backward-compatibility
-	// OptionStringAPIEndpoint is a backward-compat alias for OptionStringEndpoint
-	// retained for compatibility with the legacy arrow-adbc bigquery driver.
-	OptionStringAPIEndpoint = "adbc.bigquery.sql.api_endpoint"
-
 	OptionValueAuthTypeDefault              = "auth_bigquery"
 	OptionValueAuthTypeJSONCredentialFile   = "json_credential_file"
 	OptionValueAuthTypeJSONCredentialString = "json_credential_string"
 	OptionValueAuthTypeAnonymous            = "anonymous"
 	OptionValueAuthTypeUserAuthentication   = "user_authentication"
+	// OptionValueAuthTypeAccessToken authenticates with the OAuth 2.0 access
+	// token in OptionAuthAccessToken. The driver sends the token as it is and
+	// never refreshes it.
+	OptionValueAuthTypeAccessToken = "access_token"
 	// WithAppDefaultCredentials instructs the driver to authenticate using
 	// Application Default Credentials (ADC).
 	OptionValueAuthTypeAppDefaultCredentials = "app_default_credentials"
@@ -74,28 +74,9 @@ const (
 	OptionAuthClientSecret = "bigquery.auth.client_secret"
 	OptionAuthRefreshToken = "bigquery.auth.refresh_token"
 	OptionAuthQuotaProject = "bigquery.auth.quota_project"
-
-	// TODO (harry): migrate the options with prefix "adbc.bigquery.sql" to use the newer format
-	// TODO (harry): add the old option values to optionRemapping map for backward-compatibility
-	// OptionStringAuthAccessTokenEndpoint overrides the OAuth token endpoint used when
-	// refreshing access tokens. Defaults to AccessTokenEndpoint.
-	OptionStringAuthAccessTokenEndpoint = "adbc.bigquery.sql.auth.access_token_endpoint"
-	// OptionStringAuthAccessTokenServerName overrides the TLS server name used when
-	// contacting the access token endpoint. Defaults to AccessTokenServerName.
-	OptionStringAuthAccessTokenServerName = "adbc.bigquery.sql.auth.access_token_server_name"
-	// OptionValueAuthTypeTemporaryAccessToken instructs the driver to authenticate using
-	// a one-off bearer access token provided directly via OptionStringAuthAccessToken.
-	OptionValueAuthTypeTemporaryAccessToken = "adbc.bigquery.sql.auth_type.temporary_access_token"
-	OptionStringAuthAccessToken             = "adbc.bigquery.sql.auth.access_token"
-
-	// External-account (Workload Identity Federation): the subject token is
-	// obtained from an external OAuth2 IdP via the client-credentials grant and
-	// exchanged at Google STS.
-	OptionValueAuthTypeExternalAccount              = "adbc.bigquery.sql.auth_type.external_account"
-	OptionStringAuthExternalAccountAudience         = "adbc.bigquery.sql.auth.external_account.audience"
-	OptionStringAuthExternalAccountImpersonationURL = "adbc.bigquery.sql.auth.external_account.impersonation_url"
-	OptionStringAuthExternalAccountRequestURL       = "adbc.bigquery.sql.auth.external_account.request_url"
-	OptionStringAuthExternalAccountRequestData      = "adbc.bigquery.sql.auth.external_account.request_data"
+	// OptionAuthAccessToken is the OAuth 2.0 access token that
+	// OptionValueAuthTypeAccessToken sends. Any other auth type refuses it.
+	OptionAuthAccessToken = "bigquery.auth.access_token"
 
 	// OptionQueryParameterMode specifies if the query uses positional syntax ("?")
 	// or the named syntax ("@p"). It is illegal to mix positional and named syntax.
@@ -119,127 +100,29 @@ const (
 	OptionQueryDryRun                  = "bigquery.query.dry_run"
 	OptionQueryCreateSession           = "bigquery.query.create_session"
 	OptionQueryJobTimeout              = "bigquery.query.job_timeout"
-	// OptionQueryReservation specifies the BigQuery reservation to use for query
-	// execution. The value must be a full reservation resource path of the form
-	// "projects/<project>/locations/<location>/reservations/<reservation>".
-	// When set, the query job is submitted under the specified reservation.
-	OptionQueryReservation = "bigquery.query.reservation"
+
+	OptionQueryPartitionsMaxStreams          = "bigquery.query.partitions.max_streams"
+	OptionQueryPartitionsTargetRowsPerStream = "bigquery.query.partitions.target_rows_per_stream"
+
+	OptionQueryJobCreationMode = "bigquery.query.job_creation_mode"
+	JobCreationModeRequired    = "required"
+	JobCreationModeOptional    = "optional"
+
+	OptionQueryResultsFormat                              = "bigquery.query.results_format"
+	ResultsFormatArrow                                    = "arrow"
+	ResultsFormatStructEncoding                           = "struct_encoding"
+	OptionQueryArrowSerializationOptionsBufferCompression = "bigquery.query.arrow_serialization_options.buffer_compression"
+	ResultsCompressionLz4                                 = "lz4"
+	ResultsCompressionZstd                                = "zstd"
 
 	OptionQueryResultBufferSize    = "bigquery.query.result_buffer_size"
 	OptionQueryPrefetchConcurrency = "bigquery.query.prefetch_concurrency"
-
-	// TODO (harry): migrate the options with prefix "adbc.bigquery.sql" to use the newer format
-	// TODO (harry): add the old option values to optionRemapping map for backward-compatibility
-	// OptionStringQueryLabels accepts a JSON object string mapping label name to value
-	// to attach to the resulting BigQuery query job.
-	OptionStringQueryLabels = "adbc.bigquery.sql.query.labels"
-
-	// TODO (harry): migrate the options with prefix "adbc.bigquery.sql" to use the newer format
-	// TODO (harry): add the old option values to optionRemapping map for backward-compatibility
-	// OptionBoolQueryLinkFailedJob, when set, instructs the driver to include the
-	// BigQuery web console link to a failed query job in the error message.
-	// (Option is stored but the error-wrapping path is a TODO; see FINDINGS.)
-	OptionBoolQueryLinkFailedJob = "adbc.bigquery.sql.query.link_failed_job"
-
-	// TODO (harry): migrate the options with prefix "adbc.bigquery.sql" to use the newer format
-	// TODO (harry): add the old option values to optionRemapping map for backward-compatibility
-	// OptionBoolUseStorageApiDisabledClient instructs the driver to use the legacy
-	// RowIterator API instead of the Storage Read API. This is required for queries
-	// that reference pseudo-columns like _PARTITIONDATE and _PARTITIONTIME, which
-	// return null over the Storage Read API.
-	OptionBoolUseStorageApiDisabledClient = "adbc.bigquery.sql.query.use_storage_api_disabled_client"
-
-	// ContextKeyUseStorageApiDisabledClient signals to runQuery via
-	// context that it should fall back to the row-based iterator
-	// (bigquery.RowIterator + rowsToArrowRecordBatch) instead of the
-	// Storage Read API, so pseudo-columns like _PARTITIONDATE return
-	// values instead of nulls.
-	ContextKeyUseStorageApiDisabledClient = "USE_STORAGE_API_DISABLED_CLIENT"
-
-	// TODO (harry): migrate the options with prefix "adbc.bigquery.sql" to use the newer format
-	// TODO (harry): add the old option values to optionRemapping map for backward-compatibility
-	// Copy table options — copy_table.source and copy_table.destination each accept
-	// a `[[project.]dataset.]table` reference; write_disposition takes a standard
-	// BigQuery WRITE_TRUNCATE/WRITE_APPEND/WRITE_EMPTY value.
-	OptionStringCopyTableSource           = "adbc.bigquery.copy_table.source"
-	OptionStringCopyTableDestination      = "adbc.bigquery.copy_table.destination"
-	OptionStringCopyTableWriteDisposition = "adbc.bigquery.copy_table.write_disposition"
-
-	// TODO (harry): migrate the options with prefix "adbc.bigquery.sql" to use the newer format
-	// TODO (harry): add the old option values to optionRemapping map for backward-compatibility
-	// OptionJsonUpdateTableColumnsDescription accepts a JSON object
-	// {column: description} to be applied to the destination table
-	// specified by OptionStringQueryDestinationTable. A column key is a
-	// dot-separated path, so fields nested inside RECORD columns are
-	// addressed as `a.b.c`.
-	OptionJsonUpdateTableColumnsDescription = "adbc.bigquery.table.update_columns_description"
-	// OptionJsonUpdateTableColumnsPolicyTags accepts a JSON object
-	// {column: [tag_id, ...]} setting BigQuery policy tags on individual
-	// columns of the destination table. Column keys are dot-separated
-	// paths, as for OptionJsonUpdateTableColumnsDescription. RECORD columns
-	// are skipped (policy tags cannot be attached to RECORD fields themselves).
-	OptionJsonUpdateTableColumnsPolicyTags = "adbc.bigquery.table.update_columns_policy_tags"
-	// OptionStringUpdateTableDescriptionValue sets the table-level
-	// description via Table.Update on the destination table.
-	OptionStringUpdateTableDescriptionValue = "adbc.bigquery.table.update_description"
-	// OptionJsonAuthorizeViewToDatasets accepts a JSON object
-	// {view_name: [{project, dataset}, ...]} adding each view as an
-	// authorized view on the listed source datasets. Idempotent — views
-	// already authorized on a dataset are skipped.
-	OptionJsonAuthorizeViewToDatasets = "adbc.bigquery.dataset.authorize_view_to_datasets"
-	// OptionJsonGetDatasetLocation accepts a JSON object {project, dataset}
-	// and makes ExecuteQuery return the dataset's location via Dataset.Metadata
-	// (datasets.get) as a single `location` column: one row, or none when the
-	// dataset does not exist. Unlike INFORMATION_SCHEMA.SCHEMATA, this does not
-	// count against the INFORMATION_SCHEMA query rate limit.
-	OptionJsonGetDatasetLocation = "bigquery.dataset.get_location"
-
-	// TODO (harry): migrate the options with prefix "adbc.bigquery.sql" to use the newer format
-	// TODO (harry): add the old option values to optionRemapping map for backward-compatibility
-	// Legacy CSV ingest options. Prefer the new ADBC ingest API; these are
-	// kept for compatibility with callers from the legacy arrow-adbc driver.
-	OptionStringIngestFileDelimiter = "adbc.bigquery.ingest.csv_delimiter"
-	OptionStringIngestPath          = "adbc.bigquery.ingest.csv_filepath"
-	OptionStringIngestSchema        = "adbc.bigquery.ingest.csv_schema"
-
-	// TODO (harry): migrate the options with prefix "adbc.bigquery.sql" to use the newer format
-	// TODO (harry): add the old option values to optionRemapping map for backward-compatibility
-	// Dataproc / Python models options — used by the fs python-model
-	// submission path in fs/sa/crates/dbt-adapter/src/python/bigquery.
-	OptionStringDataprocReqRegion               = "adbc.bigquery.dataproc.compute_region"
-	OptionStringDataprocReqProject              = "adbc.bigquery.dataproc.project"
-	OptionIntDataprocReqPoolingTimeout          = "adbc.bigquery.dataproc.pooling_timeout"
-	OptionStringCreateBatchReqParent            = "adbc.bigquery.create_batch.parent"
-	OptionStringCreateBatchReqBatchYML          = "adbc.bigquery.create_batch.batch_yml"
-	OptionStringCreateBatchReqBatchId           = "adbc.bigquery.create_batch.batch_id"
-	OptionStringDataprocSubmitJobReqClusterName = "adbc.bigquery.dataproc.submit_job.cluster_name"
-	OptionStringDataprocSubmitJobReqGCSPath     = "adbc.bigquery.dataproc.submit_job.gcs_path"
-	OptionStringWriteGCSBucket                  = "adbc.bigquery.write_gcs.bucket"
-	OptionStringWriteGCSObjectName              = "adbc.bigquery.write_gcs.object_name"
-	OptionStringWriteGCSContent                 = "adbc.bigquery.write_gcs.content"
-
-	// TODO (harry): migrate the options with prefix "adbc.bigquery.sql" to use the newer format
-	// TODO (harry): add the old option values to optionRemapping map for backward-compatibility
-	// Vertex AI Notebook execution options — used by dbt python models
-	// via bigframes.
-	OptionStringNotebookExecuteJobGscPath       = "adbc.bigquery.notebook_execute_job.gsc_path"
-	OptionStringNotebookExecuteJobModelFileName = "adbc.bigquery.notebook_execute_job.model_file_name"
-	OptionStringNotebookExecuteJobModelName     = "adbc.bigquery.notebook_execute_job.model_name"
-	OptionStringNotebookExecuteJobGscBucket     = "adbc.bigquery.notebook_execute_job.gsc_bucket"
-	OptionStringNotebookExecuteJobTemplateId    = "adbc.bigquery.notebook_execute_job.template_id"
-	OptionStringNotebookExecuteJobParent        = "adbc.bigquery.notebook_execute_job.parent"
-	OptionStringNotebookExecuteJobProject       = "adbc.bigquery.notebook_execute_job.project"
-	OptionStringNotebookExecuteJobRegion        = "adbc.bigquery.notebook_execute_job.region"
 
 	defaultQueryResultBufferSize    = 200
 	defaultQueryPrefetchConcurrency = 10
 
 	AccessTokenEndpoint   = "https://accounts.google.com/o/oauth2/token"
 	AccessTokenServerName = "google.com"
-
-	// Google STS endpoint and default subject-token type for external-account.
-	DefaultSTSTokenURL      = "https://sts.googleapis.com/v1/token"
-	DefaultSubjectTokenType = "urn:ietf:params:oauth:token-type:jwt"
 
 	// OptionImpersonateTargetPrincipal instructs the driver to impersonate the
 	// given service account email.
@@ -258,6 +141,11 @@ const (
 	// given duration (e.g. "3600s").
 	OptionImpersonateLifetime = "bigquery.impersonate.lifetime"
 
+	// OptionImpersonateSubject instructs the driver to impersonate the given
+	// user through domain-wide delegation of the target principal. It needs
+	// OptionImpersonateTargetPrincipal.
+	OptionImpersonateSubject = "bigquery.impersonate.subject"
+
 	// OptionBulkIngestMethod specifies the bulk ingest implementation to use.
 	// Default is "load" (Parquet + LoaderFrom). "storage_write" uses Storage Write API.
 	OptionBulkIngestMethod                  = "bigquery.bulk_ingest.method"
@@ -271,17 +159,18 @@ const (
 	OptionValueCompressionLZ4   = "lz4"
 	OptionValueCompressionZSTD  = "zstd"
 
-	// OptionGetObjectsSkipTableMetadata, when true, makes GetObjects at
-	// ObjectDepthTables enumerate tables with tables.list alone instead of
-	// issuing an additional tables.get per table. table_type is taken from the
-	// list response and table_constraints is left null. Depths that include
-	// columns are unaffected. Default is false.
-	OptionGetObjectsSkipTableMetadata = "bigquery.get_objects.skip_table_metadata"
+	OptionCustomUserAgent = "bigquery.user_agent"
 
-	// OptionGetObjectsDisableWildcards, when true, makes GetObjects perform 
-	// an exact match lookup against the provided filters instead of trying to use
-	// regex wildcards.
-	OptionGetObjectsDisableWildcards = "bigquery.get_objects.disable_wildcards"
+	// OptionSkipHiddenDatasets makes GetObjects leave out hidden datasets: those
+	// whose name starts with an underscore, including the datasets that hold
+	// cached query results. Default: false.
+	OptionSkipHiddenDatasets = "bigquery.skip_hidden_datasets"
+	// OptionSkipQueryResultTables makes GetObjects leave out the tables of
+	// cached query results: tables whose name starts with "anon" in the hidden
+	// datasets BigQuery names "_" and 40 hex digits. The driver skips them
+	// without getting their metadata. Tables in a user's hidden datasets are
+	// kept. Default: false.
+	OptionSkipQueryResultTables = "bigquery.skip_query_result_tables"
 )
 
 var (
@@ -332,7 +221,6 @@ var (
 		"adbc.bigquery.sql.query.use_legacy_sql":              OptionQueryUseLegacySQL,
 		"adbc.bigquery.sql.query.write_disposition":           OptionQueryWriteDisposition,
 		"adbc.bigquery.sql.storage_endpoint":                  OptionStorageEndpoint,
-		"adbc.bigquery.sql.storage_read_api_endpoint":         OptionStorageEndpoint,
 	}
 )
 
@@ -363,10 +251,12 @@ type driverImpl struct {
 func NewDriver(alloc memory.Allocator) driverbase.Driver {
 	info := driverbase.DefaultDriverInfo("BigQuery")
 	info.MustRegister(map[adbc.InfoCode]any{
-		adbc.InfoDriverName:      "ADBC Driver Foundry Driver for BigQuery",
-		adbc.InfoVendorSql:       true,
-		adbc.InfoVendorSubstrait: false,
-		adbc.InfoVendorVersion:   infoVendorVersion,
+		adbc.InfoCode(flightsql.SqlInfoSchemaTerm):  "Dataset",
+		adbc.InfoCode(flightsql.SqlInfoCatalogTerm): "Project",
+		adbc.InfoDriverName:                         "ADBC Driver Foundry Driver for BigQuery",
+		adbc.InfoVendorSql:                          true,
+		adbc.InfoVendorSubstrait:                    false,
+		adbc.InfoVendorVersion:                      infoVendorVersion,
 	})
 	return driverbase.NewDriver(&driverImpl{
 		DriverImplBase: driverbase.NewDriverImplBase(info, alloc),
@@ -374,13 +264,14 @@ func NewDriver(alloc memory.Allocator) driverbase.Driver {
 }
 
 func (d *driverImpl) NewDatabaseWithContext(ctx context.Context, opts map[string]string) (adbc.DatabaseWithContext, error) {
-	dbBase, err := driverbase.NewDatabaseImplBase(ctx, &d.DriverImplBase)
+	dbBase, err := driverbase.NewDatabaseImplBase(ctx, &d.DriverImplBase, driverbase.TracingOptions{})
 	if err != nil {
 		return nil, err
 	}
 	db := &databaseImpl{
 		DatabaseImplBase: dbBase,
 		authType:         OptionValueAuthTypeDefault,
+		queryDefaults:    newQueryDefaults(),
 	}
 	if err := db.SetOptions(ctx, opts); err != nil {
 		return nil, err
@@ -389,39 +280,39 @@ func (d *driverImpl) NewDatabaseWithContext(ctx context.Context, opts map[string
 	return driverbase.NewDatabase(db), nil
 }
 
-// stringToTable resolves a `[[ProjectId.]DatasetId.]TableId` reference against
-// the connection's defaults and returns a table bound to the connection's
-// client. The table must be obtained through the client — see
-// connectionImpl.table.
-func stringToTable(cnxn *connectionImpl, value string) (*bigquery.Table, error) {
+func stringToTable(defaultProjectID, defaultDatasetID, value string) (*bigquery.Table, error) {
 	parts := strings.Split(value, ".")
-	// A legacy domain-scoped project ID (example.com:my-project) contains dots, but dataset and
-	// table IDs can't contain dots or colons, so the project ends at the first dot after the colon.
-	if colon := strings.LastIndexByte(value, ':'); colon >= 0 {
-		if dot := strings.IndexByte(value[colon:], '.'); dot >= 0 {
-			parts = strings.Split(value[colon:], ".")
-			parts[0] = value[:colon+dot]
+	if slices.Contains(parts, "") {
+		return nil, adbc.Error{
+			Code: adbc.StatusInvalidArgument,
+			Msg:  fmt.Sprintf("[bq] invalid table reference format, expected `[[ProjectId.][Catalog.]DatasetId.]TableId`, got: `%s`", value),
 		}
 	}
-	projectID, datasetID := cnxn.catalog, cnxn.dbSchema
-	var tableID string
+	table := &bigquery.Table{
+		ProjectID: defaultProjectID,
+		DatasetID: defaultDatasetID,
+	}
 	switch len(parts) {
 	case 1:
-		tableID = parts[0]
+		table.TableID = parts[0]
 	case 2:
-		datasetID = parts[0]
-		tableID = parts[1]
+		table.DatasetID = parts[0]
+		table.TableID = parts[1]
 	case 3:
-		projectID = parts[0]
-		datasetID = parts[1]
-		tableID = parts[2]
+		table.ProjectID = parts[0]
+		table.DatasetID = parts[1]
+		table.TableID = parts[2]
+	case 4:
+		table.ProjectID = parts[0]
+		table.DatasetID = parts[1] + "." + parts[2]
+		table.TableID = parts[3]
 	default:
 		return nil, adbc.Error{
 			Code: adbc.StatusInvalidArgument,
-			Msg:  fmt.Sprintf("[bq] invalid table reference format, expected `[[ProjectId.]DatasetId.]TableId`, got: `%s`", value),
+			Msg:  fmt.Sprintf("[bq] invalid table reference format, expected `[[ProjectId.][Catalog.]DatasetId.]TableId`, got: `%s`", value),
 		}
 	}
-	return cnxn.table(projectID, datasetID, tableID), nil
+	return table, nil
 }
 
 func stringToTableCreateDisposition(value string) (bigquery.TableCreateDisposition, error) {
@@ -471,7 +362,14 @@ func tableToString(value *bigquery.Table) string {
 	}
 }
 
-// ErrorDetailJobErrorReason is the error reason of a query job that BigQuery
-// reports as done and failed, so a client can tell it is safe to submit a new
-// job.
-const ErrorDetailJobErrorReason = "adbc.bigquery.job.error_reason"
+func stringToCustomUserAgent(value string) string {
+	version := driverbase.DriverVersion()
+	if version == "" || version == driverbase.UnknownVersion {
+		version = "unknown"
+	}
+	driverUserAgent := fmt.Sprintf("Google-BigQuery-ADBC-Go/%s", version)
+	if value != "" {
+		driverUserAgent = fmt.Sprintf("%s %s", driverUserAgent, value)
+	}
+	return driverUserAgent
+}

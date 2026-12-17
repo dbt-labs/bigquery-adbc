@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"slices"
 	"strings"
 
@@ -36,6 +37,7 @@ import (
 	"github.com/googleapis/gax-go/v2"
 	"github.com/googleapis/gax-go/v2/apierror"
 	bq "google.golang.org/api/bigquery/v2"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/iterator"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -142,6 +144,11 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 	if job == nil {
 		// we may already have a job if the fast path was attempted above
 		job, err = query.Run(ctx)
+		// A 409 means an earlier attempt of this insert already created the
+		// job. The job ID is unique to this execution, so attach to it.
+		if apiErr, ok := errors.AsType[*googleapi.Error](err); ok && apiErr.Code == http.StatusConflict {
+			job, err = client.JobFromIDLocation(ctx, query.JobID, query.Location)
+		}
 		if err != nil {
 			return nil, nil, "", -1, errToAdbcErr(adbc.StatusInternal, err, "run query")
 		}
@@ -192,7 +199,16 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 	}
 
 	if err := js.Err(); err != nil {
-		return nil, enhancer, jobID, -1, wrap(errToAdbcErr(adbc.StatusInternal, err, "complete job"))
+		// Tag only a job BigQuery reports as done and failed, so the caller
+		// knows a new job is safe to submit.
+		jobErr := errToAdbcErr(adbc.StatusInternal, err, "complete job")
+		if adbcErr, ok := jobErr.(adbc.Error); ok {
+			if bqErr, ok := errors.AsType[*bigquery.Error](err); ok {
+				adbcErr.Details = append(adbcErr.Details, &adbc.TextErrorDetail{Name: ErrorDetailJobErrorReason, Detail: bqErr.Reason})
+				jobErr = adbcErr
+			}
+		}
+		return nil, enhancer, jobID, -1, wrap(jobErr)
 	} else if !js.Done() {
 		return nil, enhancer, jobID, -1, wrap(adbc.Error{
 			Code: adbc.StatusInternal,
@@ -246,6 +262,12 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 			return nil, enhancer, jobID, -1, wrap(errToAdbcErr(adbc.StatusInternal, err, "read query results"))
 		}
 
+		// A script whose last statement returns nothing has no schema, and
+		// opening a stream on it hangs until the context is canceled.
+		if mayReturnResults && stats.StatementType == "SCRIPT" && len(iter.Schema) == 0 {
+			mayReturnResults = false
+		}
+
 		// We need to detect if this actually returned data. Originally we
 		// checked for the presence of a schema, but it turns out statements
 		// like CREATE VIEW return a schema! Then we checked if there are
@@ -253,7 +275,13 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 		// iter.TotalRows == 0 (this is valid as per the API: the field is not
 		// _necessarily_ populated until after a call to Next). Finally we use
 		// job statistics instead
-		if mayReturnResults {
+		useStorageApiDisabledClient, _ := ctx.Value(ContextKeyUseStorageApiDisabledClient).(bool)
+		if mayReturnResults && useStorageApiDisabledClient {
+			// The Storage Read API returns nulls for pseudo-columns like
+			// _PARTITIONDATE, so page rows through the REST API instead.
+			arrowIterator = newRowBasedArrowIterator(iter, st.cnxn.Alloc)
+			totalRows = int64(iter.TotalRows)
+		} else if mayReturnResults {
 			if arrowIterator, err = iter.ArrowIterator(); err != nil {
 				if stats.StatementType == "SCRIPT" && err.Error() == "failed to resolve table for script job: no child jobs found" {
 					// Script job with no results
@@ -274,6 +302,7 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 			}
 			totalRows = int64(iter.TotalRows)
 		} else if statsOk {
+			arrowIterator = emptyArrowIterator{iter.Schema}
 			totalRows = stats.NumDMLAffectedRows
 		} else {
 			arrowIterator = emptyArrowIterator{iter.Schema}

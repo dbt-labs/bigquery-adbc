@@ -46,27 +46,38 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/google/externalaccount"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
+	bqv2 "google.golang.org/api/bigquery/v2"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/impersonate"
 	"google.golang.org/api/iterator"
 	"google.golang.org/api/option"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"resty.dev/v3"
 )
 
 type connectionImpl struct {
 	driverbase.ConnectionImplBase
 
-	authType        string
-	credentialsType option.CredentialsType
-	credentials     string
-	clientID        string
-	clientSecret    string
-	refreshToken    string
-	accessToken     string
-	quotaProject    string
+	authType              string
+	credentialsType       option.CredentialsType
+	credentials           string
+	clientID              string
+	clientSecret          string
+	refreshToken          string
+	accessToken           string
+	accessTokenEndpoint   string
+	accessTokenServerName string
+	quotaProject          string
+
+	// External-account (Workload Identity Federation) options.
+	externalAccountAudience         string
+	externalAccountImpersonationURL string
+	externalAccountRequestURL       string
+	externalAccountRequestData      string
 
 	impersonateTargetPrincipal string
 	impersonateDelegates       []string
@@ -103,24 +114,35 @@ type connectionImpl struct {
 	// once; see tableMetadataConcurrency.
 	tableMetadataLimit *semaphore.Weighted
 
+	getObjectsSkipTableMetadata bool
+	getObjectsDisableWildcards  bool
+
 	client             *bigquery.Client
 	storageAuthOptions []option.ClientOption
+	// clientStorageApiDisabled is a parallel client that does NOT have the
+	// Storage Read API enabled. Used when a statement requests
+	// OptionBoolUseStorageApiDisabledClient, since the Storage API returns
+	// nulls for pseudo-columns like _PARTITIONDATE/_PARTITIONTIME.
+	// Initialized lazily on first use.
+	clientStorageApiDisabled *bigquery.Client
+	// tablesService is a REST client used to call tables.list directly:
+	// bigquery.Client's table iterator does not return the table type, which
+	// GetObjects needs (see listTablesWithoutMetadata). Initialized lazily on
+	// first use.
+	tablesService *bqv2.Service
 }
 
 func (c *connectionImpl) GetCatalogs(ctx context.Context, catalogFilter *string) ([]string, error) {
-	catalogPattern, err := driverbase.PatternToRegexp(catalogFilter)
+	matchCatalog, err := c.getObjectsFilter(catalogFilter)
 	if err != nil {
 		return nil, err
-	}
-	if catalogPattern == nil {
-		catalogPattern = driverbase.AcceptAll
 	}
 
 	// Connections to BQ are scoped to a particular Project, which corresponds to catalog-level namespacing.
 	// TODO: Consider enumerating projects with ResourceManager API, but this may not be "idiomatic" usage.
 	project := c.client.Project()
 	res := make([]string, 0)
-	if catalogPattern.MatchString(project) {
+	if matchCatalog(project) {
 		res = append(res, project)
 	}
 
@@ -128,17 +150,19 @@ func (c *connectionImpl) GetCatalogs(ctx context.Context, catalogFilter *string)
 }
 
 func (c *connectionImpl) GetDBSchemasForCatalog(ctx context.Context, catalog string, schemaFilter *string) ([]string, error) {
-	schemaPattern, err := driverbase.PatternToRegexp(schemaFilter)
+	if c.getObjectsDisableWildcards && schemaFilter != nil {
+		return c.getExactDBSchema(ctx, catalog, *schemaFilter)
+	}
+
+	matchSchema, err := c.getObjectsFilter(schemaFilter)
 	if err != nil {
 		return nil, err
-	}
-	if schemaPattern == nil {
-		schemaPattern = driverbase.AcceptAll
 	}
 
 	it := c.client.Datasets(ctx)
 	it.ProjectID = catalog
 	it.ListHidden = !c.skipHiddenDatasets
+	it.PageInfo().MaxSize = datasetsListPageSize
 
 	res := make([]string, 0)
 	for {
@@ -149,7 +173,7 @@ func (c *connectionImpl) GetDBSchemasForCatalog(ctx context.Context, catalog str
 		if err != nil {
 			return nil, errToAdbcErr(adbc.StatusInternal, err, "list datasets in %s", catalog)
 		}
-		if schemaPattern.MatchString(ds.DatasetID) {
+		if matchSchema(ds.DatasetID) {
 			res = append(res, ds.DatasetID)
 		}
 	}
@@ -157,13 +181,38 @@ func (c *connectionImpl) GetDBSchemasForCatalog(ctx context.Context, catalog str
 	return res, nil
 }
 
-func (c *connectionImpl) GetTablesForDBSchema(ctx context.Context, catalog string, schema string, tableFilter *string, columnFilter *string, _ []string, includeColumns bool) ([]driverbase.TableInfo, error) {
-	tablePattern, err := driverbase.PatternToRegexp(tableFilter)
+const datasetsListPageSize = 1000
+
+func (c *connectionImpl) getExactDBSchema(ctx context.Context, catalog string, schema string) ([]string, error) {
+	if _, err := c.client.DatasetInProject(catalog, schema).Metadata(ctx); err != nil {
+		return nil, errToAdbcErr(adbc.StatusIO, err, "get dataset %s.%s", catalog, schema)
+	}
+	return []string{schema}, nil
+}
+
+func (c *connectionImpl) getObjectsFilter(filter *string) (func(string) bool, error) {
+	if filter == nil {
+		return func(string) bool { return true }, nil
+	}
+	if c.getObjectsDisableWildcards {
+		name := *filter
+		return func(s string) bool { return s == name }, nil
+	}
+	pattern, err := driverbase.PatternToRegexp(filter)
 	if err != nil {
 		return nil, err
 	}
-	if tablePattern == nil {
-		tablePattern = driverbase.AcceptAll
+	return pattern.MatchString, nil
+}
+
+func (c *connectionImpl) GetTablesForDBSchema(ctx context.Context, catalog string, schema string, tableFilter *string, columnFilter *string, _ []string, includeColumns bool) ([]driverbase.TableInfo, error) {
+	matchTable, err := c.getObjectsFilter(tableFilter)
+	if err != nil {
+		return nil, err
+	}
+
+	if !includeColumns && c.getObjectsSkipTableMetadata {
+		return c.listTablesWithoutMetadata(ctx, catalog, schema, matchTable)
 	}
 
 	it := c.client.DatasetInProject(catalog, schema).Tables(ctx)
@@ -184,19 +233,16 @@ func (c *connectionImpl) GetTablesForDBSchema(ctx context.Context, catalog strin
 		if c.skipQueryResultTables && isQueryResultTable(schema, table.TableID) {
 			continue
 		}
-		if tablePattern.MatchString(table.TableID) {
+		if matchTable(table.TableID) {
 			tables = append(tables, table)
 		}
 	}
 
-	var columnPattern *regexp.Regexp
+	var matchColumn func(string) bool
 	if includeColumns {
-		columnPattern, err = driverbase.PatternToRegexp(columnFilter)
+		matchColumn, err = c.getObjectsFilter(columnFilter)
 		if err != nil {
 			return nil, err
-		}
-		if columnPattern == nil {
-			columnPattern = driverbase.AcceptAll
 		}
 	}
 
@@ -208,7 +254,7 @@ func (c *connectionImpl) GetTablesForDBSchema(ctx context.Context, catalog strin
 			}
 			return nil, errToAdbcErr(adbc.StatusInternal, err, "get table metadata for %s.%s.%s", catalog, schema, table.TableID)
 		}
-		info, err := tableInfoFromMetadata(catalog, schema, table.TableID, md, columnPattern)
+		info, err := tableInfoFromMetadata(catalog, schema, table.TableID, md, matchColumn)
 		if err != nil {
 			return nil, err
 		}
@@ -216,9 +262,9 @@ func (c *connectionImpl) GetTablesForDBSchema(ctx context.Context, catalog strin
 	})
 }
 
-// tableInfoFromMetadata converts a table's metadata. columnPattern selects the
+// tableInfoFromMetadata converts a table's metadata. matchColumn selects the
 // columns to include; nil includes none.
-func tableInfoFromMetadata(catalog string, schema string, tableID string, md *bigquery.TableMetadata, columnPattern *regexp.Regexp) (driverbase.TableInfo, error) {
+func tableInfoFromMetadata(catalog string, schema string, tableID string, md *bigquery.TableMetadata, matchColumn func(string) bool) (driverbase.TableInfo, error) {
 	var constraints []driverbase.ConstraintInfo
 	if md.TableConstraints != nil {
 		constraints = make([]driverbase.ConstraintInfo, 0)
@@ -255,10 +301,10 @@ func tableInfoFromMetadata(catalog string, schema string, tableID string, md *bi
 	}
 
 	var columns []driverbase.ColumnInfo
-	if columnPattern != nil {
+	if matchColumn != nil {
 		columns = make([]driverbase.ColumnInfo, 0)
 		for pos, fieldschema := range md.Schema {
-			if columnPattern.MatchString(fieldschema.Name) {
+			if matchColumn(fieldschema.Name) {
 				xdbcIsNullable := "YES"
 				xdbcNullable := int16(1)
 				if fieldschema.Required {
@@ -389,6 +435,148 @@ func isInaccessibleTable(err error) bool {
 	default:
 		return false
 	}
+}
+
+const tablesListPageSize = 1000
+
+// listTablesWithoutMetadata returns the tables from the catalog.schema with only
+// the table names and table types, the rest of the metadata is returned empty
+//
+// Uses tables.list from the REST API directly because bigquery.Client's Tables iterator omits table type info.
+// The iterator returned from client.DatasetInProject(catalog, schema).Tables(ctx) only provides table/project/dataset IDs
+// https://github.com/googleapis/google-cloud-go/blob/bigquery/v1.85.0/bigquery/dataset.go#L677-L698
+// https://github.com/googleapis/google-cloud-go/blob/bigquery/v1.85.0/bigquery/table.go#L29-L39
+func (c *connectionImpl) listTablesWithoutMetadata(ctx context.Context, catalog string, schema string, matchTable func(string) bool) ([]driverbase.TableInfo, error) {
+	svc, err := c.getOrCreateTablesService(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	res := make([]driverbase.TableInfo, 0)
+	pageToken := ""
+	for {
+		call := svc.Tables.List(catalog, schema).
+			MaxResults(tablesListPageSize).
+			PageToken(pageToken).
+			Fields("nextPageToken", "tables(tableReference(tableId),type)").
+			Context(ctx)
+		page, err := doWithRetry(ctx, call.Do, defaultRetryReasons)
+		if err != nil {
+			return nil, err
+		}
+		for _, t := range page.Tables {
+			if t.TableReference == nil || !matchTable(t.TableReference.TableId) {
+				continue
+			}
+			if c.skipQueryResultTables && isQueryResultTable(schema, t.TableReference.TableId) {
+				continue
+			}
+			res = append(res, driverbase.TableInfo{
+				TableName: t.TableReference.TableId,
+				TableType: canonicalTableType(t.Type),
+			})
+		}
+		if page.NextPageToken == "" {
+			return res, nil
+		}
+		pageToken = page.NextPageToken
+	}
+}
+
+// oauthErrorResponse is the OAuth 2.0 error body an IdP returns on a
+// rejected token request.
+type oauthErrorResponse struct {
+	Error            string `json:"error"`
+	ErrorDescription string `json:"error_description"`
+}
+
+const (
+	idpMaxRetries     = 5
+	idpRetryWaitMin   = 500 * time.Millisecond
+	idpRetryWaitMax   = 8 * time.Second
+	idpRequestTimeout = 30 * time.Second
+)
+
+// idpHTTPClient is shared across all IdP token requests. Retries use resty's
+// default capped exponential backoff with jitter. SetAllowNonIdempotentRetry
+// is required because the token request is a POST (resty skips POST retries
+// by default), and re-requesting a token is safe.
+var idpHTTPClient = resty.New().
+	SetTimeout(idpRequestTimeout).
+	SetRetryCount(idpMaxRetries).
+	SetRetryWaitTime(idpRetryWaitMin).
+	SetRetryMaxWaitTime(idpRetryWaitMax).
+	SetAllowNonIdempotentRetry(true)
+
+// idpTokenSupplier implements externalaccount.SubjectTokenSupplier by POSTing
+// request_data to request_url and returning the access_token.
+type idpTokenSupplier struct {
+	requestURL  string
+	requestData string
+}
+
+// SubjectToken is invoked by the externalaccount token source to fetch the
+// IdP subject token.
+// See https://pkg.go.dev/golang.org/x/oauth2/google/externalaccount#SubjectTokenSupplier
+func (s *idpTokenSupplier) SubjectToken(ctx context.Context, _ externalaccount.SupplierOptions) (string, error) {
+	resp, err := idpHTTPClient.R().
+		SetContext(ctx).
+		SetHeader("Accept", "application/json").
+		SetHeader("Content-Type", "application/x-www-form-urlencoded").
+		SetBody(s.requestData).
+		Post(s.requestURL)
+	if err != nil {
+		return "", adbc.Error{
+			Code: adbc.StatusIO,
+			Msg:  fmt.Sprintf("network error communicating with identity provider: %v", err),
+		}
+	}
+	body := resp.Bytes()
+
+	if resp.StatusCode() == http.StatusTooManyRequests {
+		return "", adbc.Error{
+			Code: adbc.StatusIO,
+			Msg:  "identity provider is rate-limiting token requests (HTTP 429); reduce concurrency or raise the provider's token rate limit",
+		}
+	}
+	if !resp.IsSuccess() {
+		// Prefer the standard OAuth 2.0 error body; fall back to a truncated raw body.
+		var oauthErr oauthErrorResponse
+		if json.Unmarshal(body, &oauthErr) == nil && oauthErr.Error != "" {
+			desc := oauthErr.ErrorDescription
+			if desc == "" {
+				desc = "no description provided"
+			}
+			return "", adbc.Error{
+				Code: adbc.StatusIO,
+				Msg:  fmt.Sprintf("identity provider rejected the token request (HTTP %d): %s - %s", resp.StatusCode(), oauthErr.Error, desc),
+			}
+		}
+		// Cap the raw body so a large HTML error page doesn't flood the message.
+		raw := string(body)
+		if len(raw) > 256 {
+			raw = raw[:253] + "..."
+		}
+		return "", adbc.Error{
+			Code: adbc.StatusIO,
+			Msg:  fmt.Sprintf("identity provider token request failed (HTTP %d): %s", resp.StatusCode(), raw),
+		}
+	}
+
+	var tokenResponse bigQueryTokenResponse
+	if err := json.Unmarshal(body, &tokenResponse); err != nil {
+		return "", adbc.Error{
+			Code: adbc.StatusInvalidArgument,
+			Msg:  fmt.Sprintf("could not parse identity provider token response as JSON (%v); the token_endpoint request_url may be returning an HTML proxy or error page instead of a token", err),
+		}
+	}
+	if tokenResponse.AccessToken == "" {
+		return "", adbc.Error{
+			Code: adbc.StatusInvalidArgument,
+			Msg:  "access_token missing from identity provider token response; check the token_endpoint request_url and request_data and that the provider issues an OIDC access token",
+		}
+	}
+	return tokenResponse.AccessToken, nil
 }
 
 type bigQueryTokenResponse struct {
@@ -565,11 +753,18 @@ func (c *connectionImpl) Rollback(ctx context.Context) error {
 
 // Close closes this connection and releases any associated resources.
 func (c *connectionImpl) Close(ctx context.Context) error {
-	err := c.client.Close()
-	if err != nil {
-		return errToAdbcErr(adbc.StatusIO, err, "close client")
+	var firstErr error
+	if c.client != nil {
+		if err := c.client.Close(); err != nil {
+			firstErr = errToAdbcErr(adbc.StatusIO, err, "close client")
+		}
 	}
-	return nil
+	if c.clientStorageApiDisabled != nil {
+		if err := c.clientStorageApiDisabled.Close(); err != nil && firstErr == nil {
+			firstErr = errToAdbcErr(adbc.StatusIO, err, "close storage-api-disabled client")
+		}
+	}
+	return firstErr
 }
 
 // Metadata methods
@@ -718,13 +913,25 @@ func (c *connectionImpl) GetOption(ctx context.Context, key string) (string, err
 		return c.authType, nil
 	case OptionAuthCredentialsType:
 		return string(c.credentialsType), nil
-	case OptionAuthCredentials, OptionAuthClientSecret, OptionAuthRefreshToken, OptionAuthAccessToken:
+	case OptionAuthCredentials, OptionAuthClientSecret, OptionAuthRefreshToken, OptionAuthAccessToken, OptionStringAuthAccessToken:
 		return "", adbc.Error{
 			Code: adbc.StatusNotFound,
 			Msg:  fmt.Sprintf("[bq] option '%s' is write-only", key),
 		}
 	case OptionAuthClientID:
 		return c.clientID, nil
+	case OptionStringAuthAccessTokenEndpoint:
+		return c.accessTokenEndpoint, nil
+	case OptionStringAuthAccessTokenServerName:
+		return c.accessTokenServerName, nil
+	case OptionStringAuthExternalAccountAudience:
+		return c.externalAccountAudience, nil
+	case OptionStringAuthExternalAccountImpersonationURL:
+		return c.externalAccountImpersonationURL, nil
+	case OptionStringAuthExternalAccountRequestURL:
+		return c.externalAccountRequestURL, nil
+	case OptionStringAuthExternalAccountRequestData:
+		return c.externalAccountRequestData, nil
 	case OptionAuthQuotaProject:
 		return c.quotaProject, nil
 	case OptionProjectID:
@@ -758,6 +965,16 @@ func (c *connectionImpl) GetOption(ctx context.Context, key string) (string, err
 		return strconv.FormatBool(c.skipHiddenDatasets), nil
 	case OptionSkipQueryResultTables:
 		return strconv.FormatBool(c.skipQueryResultTables), nil
+	case OptionGetObjectsSkipTableMetadata:
+		if c.getObjectsSkipTableMetadata {
+			return adbc.OptionValueEnabled, nil
+		}
+		return adbc.OptionValueDisabled, nil
+	case OptionGetObjectsDisableWildcards:
+		if c.getObjectsDisableWildcards {
+			return adbc.OptionValueEnabled, nil
+		}
+		return adbc.OptionValueDisabled, nil
 	default:
 		return c.ConnectionImplBase.GetOption(ctx, key)
 	}
@@ -799,6 +1016,20 @@ func (c *connectionImpl) SetOption(ctx context.Context, key string, value string
 		c.refreshToken = value
 	case OptionAuthAccessToken:
 		c.accessToken = value
+	case OptionStringAuthAccessToken:
+		c.accessToken = value
+	case OptionStringAuthAccessTokenEndpoint:
+		c.accessTokenEndpoint = value
+	case OptionStringAuthAccessTokenServerName:
+		c.accessTokenServerName = value
+	case OptionStringAuthExternalAccountAudience:
+		c.externalAccountAudience = value
+	case OptionStringAuthExternalAccountImpersonationURL:
+		c.externalAccountImpersonationURL = value
+	case OptionStringAuthExternalAccountRequestURL:
+		c.externalAccountRequestURL = value
+	case OptionStringAuthExternalAccountRequestData:
+		c.externalAccountRequestData = value
 	case OptionAuthQuotaProject:
 		c.quotaProject = value
 	case OptionImpersonateTargetPrincipal:
@@ -858,6 +1089,30 @@ func (c *connectionImpl) SetOption(ctx context.Context, key string, value string
 			}
 		}
 		return c.SetOptionInt(ctx, key, n)
+	case OptionGetObjectsSkipTableMetadata:
+		switch value {
+		case adbc.OptionValueEnabled:
+			c.getObjectsSkipTableMetadata = true
+		case adbc.OptionValueDisabled:
+			c.getObjectsSkipTableMetadata = false
+		default:
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] invalid %s value: %q (expected %q or %q)", key, value, adbc.OptionValueEnabled, adbc.OptionValueDisabled),
+			}
+		}
+	case OptionGetObjectsDisableWildcards:
+		switch value {
+		case adbc.OptionValueEnabled:
+			c.getObjectsDisableWildcards = true
+		case adbc.OptionValueDisabled:
+			c.getObjectsDisableWildcards = false
+		default:
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] invalid %s value: %q (expected %q or %q)", key, value, adbc.OptionValueEnabled, adbc.OptionValueDisabled),
+			}
+		}
 	default:
 		return c.ConnectionImplBase.SetOption(ctx, key, value)
 	}
@@ -898,18 +1153,16 @@ func (c *connectionImpl) SetOptionInt(ctx context.Context, key string, value int
 	}
 }
 
-func (c *connectionImpl) newClient(ctx context.Context) error {
-	if c.catalog == "" {
-		return adbc.Error{
-			Code: adbc.StatusInvalidArgument,
-			Msg:  "[bq] ProjectID is empty",
-		}
-	}
-
+// authOptions builds the slice of google.golang.org/api/option client
+// options reflecting the connection's configured auth type and
+// impersonation/quota settings. Exposed so auxiliary clients (secondary
+// BigQuery client without Storage Read API, Dataproc, GCS, …) can be
+// created with the same credentials.
+func (c *connectionImpl) authOptions(ctx context.Context) ([]option.ClientOption, error) {
 	authOptions := []option.ClientOption{}
 
-	if c.accessToken != "" && c.authType != OptionValueAuthTypeAccessToken {
-		return adbc.Error{
+	if c.accessToken != "" && c.authType != OptionValueAuthTypeAccessToken && c.authType != OptionValueAuthTypeTemporaryAccessToken {
+		return nil, adbc.Error{
 			Code: adbc.StatusInvalidArgument,
 			Msg:  fmt.Sprintf("[bq] `%s` requires `%s=%s`", OptionAuthAccessToken, OptionAuthType, OptionValueAuthTypeAccessToken),
 		}
@@ -919,40 +1172,40 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 	switch c.authType {
 	case OptionValueAuthTypeJSONCredentialFile:
 		if strings.TrimSpace(c.credentials) == "" {
-			return adbc.Error{
+			return nil, adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionAuthCredentials),
 			}
 		}
 		if strings.HasPrefix(strings.TrimSpace(c.credentials), "{") {
-			return adbc.Error{
+			return nil, adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  "[bq] credential file path appears to be inline JSON; use json_credential_string auth type",
 			}
 		}
 		if strings.ContainsAny(c.credentials, "\r\n") {
-			return adbc.Error{
+			return nil, adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  "[bq] credential file path must be a single-line file path",
 			}
 		}
 		data, err := readCredentialFile(c.credentials)
 		if err != nil {
-			return adbc.Error{
+			return nil, adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  fmt.Sprintf("[bq] failed to read credential file: %s", err.Error()),
 			}
 		}
 		detected, err := detectCredentialTypeFromJSON(data)
 		if err != nil {
-			return adbc.Error{
+			return nil, adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  fmt.Sprintf("[bq] failed to detect credential type from file %q: %s", c.credentials, err.Error()),
 			}
 		}
 		credType := c.credentialsType
 		if credType != "" && detected != credType {
-			return adbc.Error{
+			return nil, adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  fmt.Sprintf("[bq] credential file %q has type %q, expected %q", c.credentials, detected, credType),
 			}
@@ -965,21 +1218,21 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 		authOptions = append(authOptions, option.WithAuthCredentialsJSON(credType, data))
 	case OptionValueAuthTypeJSONCredentialString:
 		if strings.TrimSpace(c.credentials) == "" {
-			return adbc.Error{
+			return nil, adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionAuthCredentials),
 			}
 		}
 		detected, err := detectCredentialTypeFromJSON([]byte(c.credentials))
 		if err != nil {
-			return adbc.Error{
+			return nil, adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  fmt.Sprintf("[bq] failed to detect credential type from JSON: %s", err.Error()),
 			}
 		}
 		credType := c.credentialsType
 		if credType != "" && detected != credType {
-			return adbc.Error{
+			return nil, adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  fmt.Sprintf("[bq] credential JSON has type %q, expected %q", detected, credType),
 			}
@@ -992,48 +1245,99 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 		authOptions = append(authOptions, option.WithAuthCredentialsJSON(credType, []byte(c.credentials)))
 	case OptionValueAuthTypeUserAuthentication:
 		if c.clientID == "" {
-			return adbc.Error{
+			return nil, adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionAuthClientID),
 			}
 		}
 		if c.clientSecret == "" {
-			return adbc.Error{
+			return nil, adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionAuthClientSecret),
 			}
 		}
 		if c.refreshToken == "" {
-			return adbc.Error{
+			return nil, adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionAuthRefreshToken),
 			}
 		}
 		c.Logger.Debug("Using user OAuth authentication")
+		// Fall back to defaults if access token endpoint / server name not provided.
+		if c.accessTokenEndpoint == "" {
+			c.accessTokenEndpoint = AccessTokenEndpoint
+		}
+		if c.accessTokenServerName == "" {
+			c.accessTokenServerName = AccessTokenServerName
+		}
 		authOptions = append(authOptions, option.WithTokenSource(c))
 	case OptionValueAuthTypeAccessToken:
 		if c.accessToken == "" {
-			return adbc.Error{
+			return nil, adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionAuthAccessToken),
 			}
 		}
 		// Impersonation below replaces the base credential with ADC, which would drop this token.
 		if c.hasImpersonationOptions() {
-			return adbc.Error{
+			return nil, adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  fmt.Sprintf("[bq] `%s` cannot be combined with impersonation", OptionAuthAccessToken),
 			}
 		}
 		c.Logger.Debug("Using a static OAuth access token")
 		authOptions = append(authOptions, option.WithTokenSource(oauth2.StaticTokenSource(&oauth2.Token{AccessToken: c.accessToken})))
+	case OptionValueAuthTypeTemporaryAccessToken:
+		if c.accessToken == "" {
+			return nil, adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionStringAuthAccessToken),
+			}
+		}
+		c.Logger.Debug("Using temporary access token authentication")
+		authOptions = append(authOptions, option.WithTokenSource(
+			oauth2.StaticTokenSource(&oauth2.Token{
+				AccessToken: c.accessToken,
+				TokenType:   "Bearer",
+			}),
+		))
+	case OptionValueAuthTypeExternalAccount:
+		if c.externalAccountAudience == "" {
+			return nil, adbc.Error{Code: adbc.StatusInvalidArgument, Msg: fmt.Sprintf("[bq] `%s` parameter is empty", OptionStringAuthExternalAccountAudience)}
+		}
+		if c.externalAccountRequestURL == "" {
+			return nil, adbc.Error{Code: adbc.StatusInvalidArgument, Msg: fmt.Sprintf("[bq] `%s` parameter is empty", OptionStringAuthExternalAccountRequestURL)}
+		}
+		if c.externalAccountRequestData == "" {
+			return nil, adbc.Error{Code: adbc.StatusInvalidArgument, Msg: fmt.Sprintf("[bq] `%s` parameter is empty", OptionStringAuthExternalAccountRequestData)}
+		}
+		cfg := externalaccount.Config{
+			Audience:                       c.externalAccountAudience,
+			SubjectTokenType:               DefaultSubjectTokenType,
+			TokenURL:                       DefaultSTSTokenURL,
+			ServiceAccountImpersonationURL: c.externalAccountImpersonationURL,
+			Scopes:                         c.impersonateScopes,
+			SubjectTokenSupplier: &idpTokenSupplier{
+				requestURL:  c.externalAccountRequestURL,
+				requestData: c.externalAccountRequestData,
+			},
+		}
+		ts, err := externalaccount.NewTokenSource(ctx, cfg)
+		if err != nil {
+			return nil, adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] failed to create external-account token source: %s", err.Error()),
+			}
+		}
+		c.Logger.Debug("Using external-account (WIF) authentication")
+		authOptions = append(authOptions, option.WithTokenSource(ts))
 	case OptionValueAuthTypeAppDefaultCredentials, OptionValueAuthTypeDefault, "":
 		c.Logger.Debug("Using Application Default Credentials (ADC)", "authType", c.authType)
 		// Use Application Default Credentials (default behavior)
 		// No additional options needed - ADC is used by default
 	case OptionValueAuthTypeAnonymous:
 		if c.hasImpersonationOptions() {
-			return adbc.Error{
+			return nil, adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  "[bq] service account impersonation cannot be used with anonymous authentication",
 			}
@@ -1041,7 +1345,7 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 		c.Logger.Debug("Using anonymous authentication")
 		authOptions = append(authOptions, option.WithoutAuthentication())
 	default:
-		return adbc.Error{
+		return nil, adbc.Error{
 			Code: adbc.StatusInvalidArgument,
 			Msg:  fmt.Sprintf("[bq] unknown auth type: %s", c.authType),
 		}
@@ -1050,7 +1354,7 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 	// Then, apply impersonation if configured (as a credential transformation layer)
 	if c.hasImpersonationOptions() {
 		if c.impersonateTargetPrincipal == "" {
-			return adbc.Error{
+			return nil, adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty for impersonation", OptionImpersonateTargetPrincipal),
 			}
@@ -1060,7 +1364,7 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 		impOpts := c.impersonationAuthOptions(authOptions)
 		tokenSource, err := impersonate.CredentialsTokenSource(ctx, impCfg, impOpts...)
 		if err != nil {
-			return errToAdbcErr(adbc.StatusInvalidArgument, err, "create impersonated token source")
+			return nil, errToAdbcErr(adbc.StatusInvalidArgument, err, "create impersonated token source")
 		}
 		// Replace any existing token source with the impersonated one
 		authOptions = []option.ClientOption{option.WithTokenSource(tokenSource)}
@@ -1071,10 +1375,49 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 		authOptions = append(authOptions, option.WithQuotaProject(c.quotaProject))
 	}
 
+	// Apply the requested scopes as base OAuth scopes, mirroring the legacy
+	// arrow-adbc driver. dbt-auth always sends the default scopes (bigquery,
+	// cloud-platform, drive, userinfo.email) via the impersonate.scopes option;
+	// they are the base auth scopes for every connection, not an impersonation
+	// trigger. Without this, non-impersonation connections would silently drop
+	// them (e.g. breaking Drive-backed external tables).
+	// FIXME: separate base scopes from impersonate scopes
+	if len(c.impersonateScopes) != 0 {
+		authOptions = append(authOptions, option.WithScopes(c.impersonateScopes...))
+	}
+
+	return authOptions, nil
+}
+
+// withBigQueryRESTEndpoint overwrites the BigQuery SDK's own default
+// endpoint with a custom one, appending the REST API's base path so the
+// override still routes somewhere real.
+//
+// Safety: assumes endpoint was set via databaseImpl.SetOption, which
+// validates it parses as an http(s) URL. Not safe for arbitrary/unsanitized
+// endpoint values.
+func withBigQueryRESTEndpoint(endpoint string) option.ClientOption {
+	joined, _ := url.JoinPath(endpoint, "bigquery/v2/")
+	return option.WithEndpoint(joined)
+}
+
+func (c *connectionImpl) newClient(ctx context.Context) error {
+	if c.catalog == "" {
+		return adbc.Error{
+			Code: adbc.StatusInvalidArgument,
+			Msg:  "[bq] ProjectID is empty",
+		}
+	}
+
+	authOptions, err := c.authOptions(ctx)
+	if err != nil {
+		return err
+	}
+
 	// Add custom endpoint if specified for BigQuery API client
 	bigQueryAuthOptions := slices.Clone(authOptions)
 	if c.endpoint != "" {
-		bigQueryAuthOptions = append(bigQueryAuthOptions, option.WithEndpoint(c.endpoint))
+		bigQueryAuthOptions = append(bigQueryAuthOptions, withBigQueryRESTEndpoint(c.endpoint))
 	}
 
 	driverUserAgent := stringToCustomUserAgent(c.customUserAgent)
@@ -1109,6 +1452,48 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 	return nil
 }
 
+// table returns a Table handle for the (project, dataset, table) triple,
+// bound to this connection's BigQuery client.
+//
+// Tables must be obtained through the client: bigquery.Table carries an
+// unexported client reference that methods like Metadata and LoaderFrom
+// dereference. A bare &bigquery.Table{...} literal leaves it nil and those
+// methods panic with a nil pointer dereference.
+func (c *connectionImpl) table(project, dataset, table string) *bigquery.Table {
+	return c.client.DatasetInProject(project, dataset).Table(table)
+}
+
+// datasetInProject returns a Dataset handle bound to this connection's client.
+func (c *connectionImpl) datasetInProject(projectID, datasetID string) *bigquery.Dataset {
+	return c.client.DatasetInProject(projectID, datasetID)
+}
+
+// getOrCreateStorageApiDisabledClient lazily constructs (and caches) a
+// BigQuery client that has NOT had its Storage Read API enabled. Required by
+// queries that select pseudo-columns like _PARTITIONDATE/_PARTITIONTIME,
+// which return null over the Storage Read API.
+func (c *connectionImpl) getOrCreateStorageApiDisabledClient(ctx context.Context) (*bigquery.Client, error) {
+	if c.clientStorageApiDisabled != nil {
+		return c.clientStorageApiDisabled, nil
+	}
+	authOptions, err := c.authOptions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if c.endpoint != "" {
+		authOptions = append(authOptions, withBigQueryRESTEndpoint(c.endpoint))
+	}
+	client, err := bigquery.NewClient(ctx, c.catalog, authOptions...)
+	if err != nil {
+		return nil, errToAdbcErr(adbc.StatusIO, err, "create non-storage-api client")
+	}
+	if c.location != "" {
+		client.Location = c.location
+	}
+	c.clientStorageApiDisabled = client
+	return client, nil
+}
+
 func (c *connectionImpl) getStorageAuthOptions() []option.ClientOption {
 	return slices.Clone(c.storageAuthOptions)
 }
@@ -1121,10 +1506,32 @@ func (c *connectionImpl) impersonationAuthOptions(baseOpts []option.ClientOption
 	return impOpts
 }
 
+// getOrCreateTablesService lazily constructs (and caches) a REST BigQuery
+// service with the same credentials and endpoint as the connection's client.
+func (c *connectionImpl) getOrCreateTablesService(ctx context.Context) (*bqv2.Service, error) {
+	if c.tablesService != nil {
+		return c.tablesService, nil
+	}
+	authOptions, err := c.authOptions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if c.endpoint != "" {
+		authOptions = append(authOptions, withBigQueryRESTEndpoint(c.endpoint))
+	}
+	svc, err := bqv2.NewService(ctx, authOptions...)
+	if err != nil {
+		return nil, errToAdbcErr(adbc.StatusIO, err, "create tables service")
+	}
+	c.tablesService = svc
+	return svc, nil
+}
+
 func (c *connectionImpl) hasImpersonationOptions() bool {
+	// Mirror the legacy arrow-adbc driver fork
+	// FIXME: separate base scopes from impersonate scopes, then fix this divergence from the upstream
 	return c.impersonateTargetPrincipal != "" ||
 		len(c.impersonateDelegates) > 0 ||
-		len(c.impersonateScopes) > 0 ||
 		c.impersonateSubject != ""
 }
 
@@ -1220,6 +1627,33 @@ var legacyKeysMap = map[string]string{
 	"BIGQUERY:clone_definition:clone_time":                        "CloneDefinition.CloneTime",
 	"BIGQUERY:etag":                                               "ETag",
 	"BIGQUERY:default_collation":                                  "DefaultCollation",
+	// Keys fs reads by their camel-case names.
+	"BIGQUERY:view_query":                                                              "ViewQuery",
+	"BIGQUERY:use_legacy_sql":                                                          "UseLegacySQL",
+	"BIGQUERY:use_standard_sql":                                                        "UseStandardSQL",
+	"BIGQUERY:require_partition_filter":                                                "RequirePartitionFilter",
+	"BIGQUERY:clustering:fields":                                                       "Clustering.Fields",
+	"BIGQUERY:expiration_time":                                                         "ExpirationTime",
+	"BIGQUERY:labels":                                                                  "Labels",
+	"BIGQUERY:external_data_config:source_format":                                      "ExternalDataConfig.SourceFormat",
+	"BIGQUERY:external_data_config:source_uris":                                        "ExternalDataConfig.SourceURIs",
+	"BIGQUERY:external_data_config:auto_detect":                                        "ExternalDataConfig.AutoDetect",
+	"BIGQUERY:external_data_config:compression":                                        "ExternalDataConfig.Compression",
+	"BIGQUERY:external_data_config:ignore_unknown_values":                              "ExternalDataConfig.IgnoreUnknownValues",
+	"BIGQUERY:external_data_config:max_bad_records":                                    "ExternalDataConfig.MaxBadRecords",
+	"BIGQUERY:external_data_config:hive_partitioning_options:mode":                     "ExternalDataConfig.HivePartitioningOptions.Mode",
+	"BIGQUERY:external_data_config:hive_partitioning_options:source_uri_prefix":        "ExternalDataConfig.HivePartitioningOptions.SourceURIPrefix",
+	"BIGQUERY:external_data_config:hive_partitioning_options:require_partition_filter": "ExternalDataConfig.HivePartitioningOptions.RequirePartitionFilter",
+	"BIGQUERY:external_data_config:decimal_target_types":                               "ExternalDataConfig.DecimalTargetTypes",
+	"BIGQUERY:external_data_config:connection_id":                                      "ExternalDataConfig.ConnectionID",
+	"BIGQUERY:external_data_config:reference_file_schema_uri":                          "ExternalDataConfig.ReferenceFileSchemaURI",
+	"BIGQUERY:external_data_config:metadata_cache_mode":                                "ExternalDataConfig.MetadataCacheMode",
+	"BIGQUERY:encryption_config:kms_key_name":                                          "EncryptionConfig.KMSKeyName",
+	"BIGQUERY:streaming_buffer:estimated_bytes":                                        "StreamingBuffer.EstimatedBytes",
+	"BIGQUERY:streaming_buffer:estimated_rows":                                         "StreamingBuffer.EstimatedRows",
+	"BIGQUERY:streaming_buffer:oldest_entry_time":                                      "StreamingBuffer.OldestEntryTime",
+	"BIGQUERY:table_constraints:primary_key:columns":                                   "TableConstraints.PrimaryKey.Columns",
+	"BIGQUERY:resource_tags":                                                           "ResourceTags",
 }
 
 func (c *connectionImpl) getTableSchemaWithFilter(ctx context.Context, catalog *string, dbSchema *string, tableName string, columnName *string) (*arrow.Schema, error) {
@@ -1392,6 +1826,8 @@ func buildField(schema *bigquery.FieldSchema, level uint) (arrow.Field, error) {
 		field.Type = arrow.PrimitiveTypes.Int64
 	case bigquery.FloatFieldType:
 		field.Type = arrow.PrimitiveTypes.Float64
+		// NOTE: FloatFieldType is "FLOAT", which is invalid as a literal in BigQuery
+		richSqlType = "FLOAT64"
 	case bigquery.BooleanFieldType:
 		field.Type = arrow.FixedWidthTypes.Boolean
 	case bigquery.TimestampFieldType:
@@ -1525,24 +1961,44 @@ func (c *connectionImpl) Token() (*oauth2.Token, error) {
 	}, nil
 }
 
+// newTokenExchangeTransport returns the transport for OAuth token-exchange
+// requests. A custom http.Transport defaults Proxy to nil, unlike
+// http.DefaultTransport, so it must be set explicitly for the token exchange
+// to honor HTTPS_PROXY/NO_PROXY like the rest of the driver's HTTP traffic.
+// See dbt-labs/dbt-core#14470.
+func newTokenExchangeTransport(serverName string) *http.Transport {
+	return &http.Transport{
+		Proxy:           http.ProxyFromEnvironment,
+		TLSClientConfig: &tls.Config{ServerName: serverName},
+	}
+}
+
 func (c *connectionImpl) getAccessToken() (*bigQueryTokenResponse, error) {
 	params := url.Values{}
 	params.Add("grant_type", "refresh_token")
 	params.Add("client_id", c.clientID)
 	params.Add("client_secret", c.clientSecret)
 	params.Add("refresh_token", c.refreshToken)
-	req, err := http.NewRequest("POST", AccessTokenEndpoint, bytes.NewBufferString(params.Encode()))
+	if len(c.impersonateScopes) > 0 {
+		params.Add("scope", strings.Join(c.impersonateScopes, " "))
+	}
+	endpoint := c.accessTokenEndpoint
+	if endpoint == "" {
+		endpoint = AccessTokenEndpoint
+	}
+	serverName := c.accessTokenServerName
+	if serverName == "" {
+		serverName = AccessTokenServerName
+	}
+	req, err := http.NewRequest("POST", endpoint, bytes.NewBufferString(params.Encode()))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
 
-	tr := &http.Transport{
-		TLSClientConfig: &tls.Config{ServerName: AccessTokenServerName},
-	}
 	client := &http.Client{
-		Transport: tr,
+		Transport: newTokenExchangeTransport(serverName),
 	}
 	resp, err := client.Do(req)
 	if err != nil {

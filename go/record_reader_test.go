@@ -29,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -852,6 +853,152 @@ func TestReadRowsArrowIteratorEarlyReleaseWithFullBuffer(t *testing.T) {
 			case <-it.done:
 			case <-time.After(5 * time.Second):
 				t.Fatal("readRowsArrowIterator goroutine leaked after early Release with full buffer")
+			}
+		})
+	}
+}
+
+// Ported from dbt-labs/arrow-adbc#153.
+func TestRunQueryRecoversExistingJobAfterDuplicateInsert(t *testing.T) {
+	const (
+		projectID = "test-project"
+		location  = "us-west1"
+	)
+
+	submittedJobIDs := make(map[string]struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/bigquery/v2/projects/test-project/jobs":
+			var submitted struct {
+				JobReference struct {
+					JobID string `json:"jobId"`
+				} `json:"jobReference"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&submitted); err != nil {
+				t.Fatalf("decode submitted job: %v", err)
+			}
+			submittedJobID := submitted.JobReference.JobID
+			if submittedJobID == "" {
+				t.Fatal("expected the driver to submit a job ID")
+			}
+			if _, exists := submittedJobIDs[submittedJobID]; exists {
+				t.Errorf("expected a distinct job ID for each execution, got %q twice", submittedJobID)
+			}
+			submittedJobIDs[submittedJobID] = struct{}{}
+
+			w.WriteHeader(http.StatusConflict)
+			_, _ = fmt.Fprint(w, `{"error":{"code":409,"message":"Already Exists: Job duplicate"}}`)
+
+		case r.Method == http.MethodGet && r.URL.Path[:len("/bigquery/v2/projects/test-project/jobs/")] == "/bigquery/v2/projects/test-project/jobs/":
+			submittedJobID := r.URL.Path[len("/bigquery/v2/projects/test-project/jobs/"):]
+			_, _ = fmt.Fprintf(w, `{"configuration":{"query":{"query":"SELECT 1","useLegacySql":false}},"jobReference":{"projectId":%q,"location":%q,"jobId":%q},"status":{"state":"DONE"},"statistics":{"creationTime":"1700000000000","startTime":"1700000000100","endTime":"1700000000200"}}`, projectID, location, submittedJobID)
+
+		case r.Method == http.MethodGet && r.URL.Path[:len("/bigquery/v2/projects/test-project/queries/")] == "/bigquery/v2/projects/test-project/queries/":
+			submittedJobID := r.URL.Path[len("/bigquery/v2/projects/test-project/queries/"):]
+			_, _ = fmt.Fprintf(w, `{"jobComplete":true,"jobReference":{"projectId":%q,"location":%q,"jobId":%q},"schema":{"fields":[]},"totalRows":"0"}`, projectID, location, submittedJobID)
+
+		default:
+			t.Fatalf("unexpected BigQuery request: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := bigquery.NewClient(
+		context.Background(),
+		projectID,
+		option.WithEndpoint(srv.URL+"/bigquery/v2/"),
+		option.WithHTTPClient(srv.Client()),
+		option.WithoutAuthentication(),
+	)
+	if err != nil {
+		t.Fatalf("create BigQuery client: %v", err)
+	}
+	defer client.Close()
+
+	query := client.Query("SELECT 1")
+	query.Location = location
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ctx := context.WithValue(context.Background(), ContextKeyUseStorageApiDisabledClient, false)
+	st := &statement{cnxn: &connectionImpl{client: client}}
+	for range 2 {
+		iterator, _, _, rows, err := runQuery(ctx, logger, client, query, false, st)
+		if err != nil {
+			t.Fatalf("run query after duplicate insert: %v", err)
+		}
+		if iterator == nil {
+			t.Fatal("expected an iterator for the recovered job")
+		}
+		if rows != 0 {
+			t.Fatalf("expected zero rows, got %d", rows)
+		}
+	}
+	if len(submittedJobIDs) != 2 {
+		t.Fatalf("expected two distinct submitted job IDs, got %d", len(submittedJobIDs))
+	}
+}
+
+func TestRunQueryFailedJobCarriesErrorReason(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     int
+		insertBody string
+		wantReason string
+	}{
+		{
+			name:       "failed job",
+			status:     http.StatusOK,
+			insertBody: `{"jobReference":{"projectId":"p","location":"US","jobId":"j"},"status":{"state":"DONE","errorResult":{"reason":"backendError","message":"injected"}}}`,
+			wantReason: "backendError",
+		},
+		{
+			name:       "request error",
+			status:     http.StatusForbidden,
+			insertBody: `{"error":{"code":403,"message":"injected","errors":[{"reason":"accessDenied"}]}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/bigquery/v2/projects/p/jobs" {
+					t.Errorf("unexpected BigQuery request: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = fmt.Fprint(w, tc.insertBody)
+			}))
+			defer srv.Close()
+
+			client, err := bigquery.NewClient(
+				context.Background(),
+				"p",
+				option.WithEndpoint(srv.URL+"/bigquery/v2/"),
+				option.WithHTTPClient(srv.Client()),
+				option.WithoutAuthentication(),
+			)
+			require.NoError(t, err)
+			defer client.Close()
+
+			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+			_, _, _, _, err = runQuery(context.Background(), logger, client, client.Query("SELECT 1"), false, &statement{cnxn: &connectionImpl{client: client}})
+
+			var adbcErr adbc.Error
+			require.True(t, errors.As(err, &adbcErr), "got %v", err)
+			var reasons []string
+			for _, detail := range adbcErr.Details {
+				if detail.Key() == ErrorDetailJobErrorReason {
+					value, _ := detail.Serialize()
+					reasons = append(reasons, string(value))
+				}
+			}
+			if tc.wantReason == "" {
+				assert.Empty(t, reasons)
+			} else {
+				assert.Equal(t, []string{tc.wantReason}, reasons)
+				assert.Contains(t, adbcErr.Msg, "(Query: https://console.cloud.google.com/")
 			}
 		})
 	}

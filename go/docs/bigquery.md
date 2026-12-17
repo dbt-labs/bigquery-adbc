@@ -157,6 +157,11 @@ The BigQuery driver supports using the [Storage Write API](https://docs.cloud.go
 
 ### Connection Options
 
+`bigquery.get_objects.disable_wildcards`
+: **Type:** boolean. **Default:** false
+
+  When enabled, `GetObjects` matches the catalog, schema, table and column filters by exact, case-sensitive name instead of as search patterns. `_` and `%` match only themselves. When the caller passes a schema filter, the driver fetches that one dataset with `datasets.get` instead of listing every dataset in the project.
+
 `bigquery.auth_type`
 : **Values:** `auth_bigquery`, `json_credential_file`, `json_credential_string`, `anonymous`, `user_authentication`, `access_token`, `app_default_credentials`, `json_credentials`, `oauth_client_ids`. **Default:** `auth_bigquery`. **URI Parameter:** `OAuthType`
 
@@ -206,6 +211,11 @@ The BigQuery driver supports using the [Storage Write API](https://docs.cloud.go
 : **Type:** string. **Default:** (empty)
 
   Override the location of the API endpoint for BigQuery; this can be used to connect to an emulator instead. It should be `http://host:port`.
+
+`bigquery.get_objects.skip_table_metadata`
+: **Type:** boolean. **Default:** false
+
+  When enabled, `GetObjects` at depth `tables` lists tables using `tables.list` alone, instead of also fetching each table's metadata with `tables.get`. This avoids one API call per table. `table_type` comes from the list response, and `table_constraints` is always null. Depths that include columns are unaffected.
 
 `bigquery.impersonate.delegates`
 : **Type:** string (comma-separated list). **Default:** (empty) **URI Parameter:** `ImpersonateDelegates`

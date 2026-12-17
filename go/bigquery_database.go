@@ -40,13 +40,21 @@ import (
 type databaseImpl struct {
 	driverbase.DatabaseImplBase
 
-	authType        string
-	credentialsType option.CredentialsType
-	credentials     string
-	clientID        string
-	clientSecret    string
-	refreshToken    string
-	accessToken     string
+	authType              string
+	credentialsType       option.CredentialsType
+	credentials           string
+	clientID              string
+	clientSecret          string
+	refreshToken          string
+	accessToken           string
+	accessTokenEndpoint   string
+	accessTokenServerName string
+
+	// External-account (Workload Identity Federation) options.
+	externalAccountAudience         string
+	externalAccountImpersonationURL string
+	externalAccountRequestURL       string
+	externalAccountRequestData      string
 
 	impersonateTargetPrincipal string
 	impersonateDelegates       []string
@@ -76,34 +84,40 @@ type databaseImpl struct {
 
 func (d *databaseImpl) Open(ctx context.Context) (adbc.ConnectionWithContext, error) {
 	conn := &connectionImpl{
-		ConnectionImplBase:         driverbase.NewConnectionImplBase(&d.DatabaseImplBase),
-		authType:                   d.authType,
-		credentialsType:            d.credentialsType,
-		credentials:                d.credentials,
-		clientID:                   d.clientID,
-		clientSecret:               d.clientSecret,
-		refreshToken:               d.refreshToken,
-		accessToken:                d.accessToken,
-		impersonateTargetPrincipal: d.impersonateTargetPrincipal,
-		impersonateDelegates:       d.impersonateDelegates,
-		impersonateScopes:          d.impersonateScopes,
-		impersonateLifetime:        d.impersonateLifetime,
-		impersonateSubject:         d.impersonateSubject,
-		catalog:                    d.projectID,
-		dbSchema:                   d.datasetID,
-		location:                   d.location,
-		endpoint:                   d.endpoint,
-		storageEndpoint:            d.storageEndpoint,
-		resultRecordBufferSize:     defaultQueryResultBufferSize,
-		prefetchConcurrency:        defaultQueryPrefetchConcurrency,
-		quotaProject:               d.quotaProject,
-		queryDefaults:              d.queryDefaults,
-		bulkIngestMethod:           d.bulkIngestMethod,
-		bulkIngestCompression:      d.bulkIngestCompression,
-		customUserAgent:            d.customUserAgent,
-		skipHiddenDatasets:         d.skipHiddenDatasets,
-		skipQueryResultTables:      d.skipQueryResultTables,
-		tableMetadataLimit:         semaphore.NewWeighted(tableMetadataConcurrency),
+		ConnectionImplBase:              driverbase.NewConnectionImplBase(&d.DatabaseImplBase),
+		authType:                        d.authType,
+		credentialsType:                 d.credentialsType,
+		credentials:                     d.credentials,
+		clientID:                        d.clientID,
+		clientSecret:                    d.clientSecret,
+		refreshToken:                    d.refreshToken,
+		accessToken:                     d.accessToken,
+		accessTokenEndpoint:             d.accessTokenEndpoint,
+		accessTokenServerName:           d.accessTokenServerName,
+		externalAccountAudience:         d.externalAccountAudience,
+		externalAccountImpersonationURL: d.externalAccountImpersonationURL,
+		externalAccountRequestURL:       d.externalAccountRequestURL,
+		externalAccountRequestData:      d.externalAccountRequestData,
+		impersonateTargetPrincipal:      d.impersonateTargetPrincipal,
+		impersonateDelegates:            d.impersonateDelegates,
+		impersonateScopes:               d.impersonateScopes,
+		impersonateLifetime:             d.impersonateLifetime,
+		impersonateSubject:              d.impersonateSubject,
+		catalog:                         d.projectID,
+		dbSchema:                        d.datasetID,
+		location:                        d.location,
+		endpoint:                        d.endpoint,
+		storageEndpoint:                 d.storageEndpoint,
+		resultRecordBufferSize:          defaultQueryResultBufferSize,
+		prefetchConcurrency:             defaultQueryPrefetchConcurrency,
+		quotaProject:                    d.quotaProject,
+		queryDefaults:                   d.queryDefaults,
+		bulkIngestMethod:                d.bulkIngestMethod,
+		bulkIngestCompression:           d.bulkIngestCompression,
+		customUserAgent:                 d.customUserAgent,
+		skipHiddenDatasets:              d.skipHiddenDatasets,
+		skipQueryResultTables:           d.skipQueryResultTables,
+		tableMetadataLimit:              semaphore.NewWeighted(tableMetadataConcurrency),
 	}
 
 	err := conn.newClient(ctx)
@@ -130,13 +144,25 @@ func (d *databaseImpl) GetOption(ctx context.Context, key string) (string, error
 		return d.authType, nil
 	case OptionAuthCredentialsType:
 		return string(d.credentialsType), nil
-	case OptionAuthCredentials, OptionAuthClientSecret, OptionAuthRefreshToken, OptionAuthAccessToken:
+	case OptionAuthCredentials, OptionAuthClientSecret, OptionAuthRefreshToken, OptionAuthAccessToken, OptionStringAuthAccessToken:
 		return "", adbc.Error{
 			Code: adbc.StatusNotFound,
 			Msg:  fmt.Sprintf("[bq] option '%s' is write-only", key),
 		}
 	case OptionAuthClientID:
 		return d.clientID, nil
+	case OptionStringAuthAccessTokenEndpoint:
+		return d.accessTokenEndpoint, nil
+	case OptionStringAuthAccessTokenServerName:
+		return d.accessTokenServerName, nil
+	case OptionStringAuthExternalAccountAudience:
+		return d.externalAccountAudience, nil
+	case OptionStringAuthExternalAccountImpersonationURL:
+		return d.externalAccountImpersonationURL, nil
+	case OptionStringAuthExternalAccountRequestURL:
+		return d.externalAccountRequestURL, nil
+	case OptionStringAuthExternalAccountRequestData:
+		return d.externalAccountRequestData, nil
 	case OptionAuthQuotaProject:
 		return d.quotaProject, nil
 	case OptionLocation:
@@ -145,7 +171,7 @@ func (d *databaseImpl) GetOption(ctx context.Context, key string) (string, error
 		return d.projectID, nil
 	case OptionDatasetID:
 		return d.datasetID, nil
-	case OptionEndpoint:
+	case OptionEndpoint, OptionStringAPIEndpoint:
 		return d.endpoint, nil
 	case OptionStorageEndpoint:
 		return d.storageEndpoint, nil
@@ -203,9 +229,12 @@ func (d *databaseImpl) SetOptions(ctx context.Context, options map[string]string
 }
 
 func (d *databaseImpl) hasImpersonationOptions() bool {
+	// Scopes are deliberately not counted: they are base auth scopes that
+	// callers (e.g. dbt-auth) always send, so counting them would make
+	// GetOption report an impersonation lifetime when none is configured.
+	// FIXME: separate base scopes from impersonate scopes, then fix this divergence from the upstream
 	return d.impersonateTargetPrincipal != "" ||
 		len(d.impersonateDelegates) > 0 ||
-		len(d.impersonateScopes) > 0 ||
 		d.impersonateSubject != ""
 }
 
@@ -236,7 +265,9 @@ func (d *databaseImpl) SetOption(ctx context.Context, key string, value string) 
 			OptionValueAuthTypeUserAuthentication,
 			OptionValueAuthTypeAccessToken,
 			OptionValueAuthTypeAppDefaultCredentials,
-			OptionValueAuthTypeAnonymous:
+			OptionValueAuthTypeAnonymous,
+			OptionValueAuthTypeExternalAccount,
+			OptionValueAuthTypeTemporaryAccessToken:
 			d.authType = value
 		default:
 			return adbc.Error{
@@ -272,6 +303,20 @@ func (d *databaseImpl) SetOption(ctx context.Context, key string, value string) 
 		d.refreshToken = value
 	case OptionAuthAccessToken:
 		d.accessToken = value
+	case OptionStringAuthAccessToken:
+		d.accessToken = value
+	case OptionStringAuthAccessTokenEndpoint:
+		d.accessTokenEndpoint = value
+	case OptionStringAuthAccessTokenServerName:
+		d.accessTokenServerName = value
+	case OptionStringAuthExternalAccountAudience:
+		d.externalAccountAudience = value
+	case OptionStringAuthExternalAccountImpersonationURL:
+		d.externalAccountImpersonationURL = value
+	case OptionStringAuthExternalAccountRequestURL:
+		d.externalAccountRequestURL = value
+	case OptionStringAuthExternalAccountRequestData:
+		d.externalAccountRequestData = value
 	case OptionAuthQuotaProject:
 		d.quotaProject = value
 	case OptionImpersonateTargetPrincipal:
@@ -302,7 +347,20 @@ func (d *databaseImpl) SetOption(ctx context.Context, key string, value string) 
 		d.projectID = value
 	case OptionDatasetID:
 		d.datasetID = value
-	case OptionEndpoint:
+	case OptionEndpoint, OptionStringAPIEndpoint:
+		parsed, err := url.Parse(value)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] %s must start with 'http://' or 'https://', got %q", key, value),
+			}
+		}
+		if !strings.HasSuffix(value, "/") {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] %s is missing a trailing '/': %q (try %q)", key, value, value+"/"),
+			}
+		}
 		d.endpoint = value
 	case OptionStorageEndpoint:
 		d.storageEndpoint = value

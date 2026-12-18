@@ -110,6 +110,7 @@ func (d *databaseImpl) Open(ctx context.Context) (adbc.ConnectionWithContext, er
 		storageEndpoint:                 d.storageEndpoint,
 		resultRecordBufferSize:          defaultQueryResultBufferSize,
 		prefetchConcurrency:             defaultQueryPrefetchConcurrency,
+		getObjectsConcurrency:           defaultGetObjectsConcurrency,
 		quotaProject:                    d.quotaProject,
 		queryDefaults:                   d.queryDefaults,
 		bulkIngestMethod:                d.bulkIngestMethod,

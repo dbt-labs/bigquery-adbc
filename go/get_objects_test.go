@@ -519,3 +519,31 @@ func TestGetObjectsDisableWildcardsOption(t *testing.T) {
 		}
 	}
 }
+
+func TestGetObjectsConcurrencyOption(t *testing.T) {
+	ctx := context.Background()
+	cnxn := &connectionImpl{getObjectsConcurrency: defaultGetObjectsConcurrency}
+	if got, err := cnxn.GetOptionInt(ctx, OptionGetObjectsConcurrency); err != nil || got != -1 {
+		t.Fatalf("expected default -1, got %d (%v)", got, err)
+	}
+	if err := cnxn.SetOption(ctx, OptionGetObjectsConcurrency, "4"); err != nil {
+		t.Fatalf("SetOption: %v", err)
+	}
+	if got, err := cnxn.GetOption(ctx, OptionGetObjectsConcurrency); err != nil || got != "4" {
+		t.Fatalf("expected 4, got %q (%v)", got, err)
+	}
+	if err := cnxn.SetOptionInt(ctx, OptionGetObjectsConcurrency, -1); err != nil {
+		t.Fatalf("SetOptionInt: %v", err)
+	}
+	if got, err := cnxn.GetOptionInt(ctx, OptionGetObjectsConcurrency); err != nil || got != -1 {
+		t.Fatalf("expected -1, got %d (%v)", got, err)
+	}
+	for _, v := range []string{"0", "-2", "abc"} {
+		if err := cnxn.SetOption(ctx, OptionGetObjectsConcurrency, v); err == nil {
+			t.Fatalf("expected error for %q", v)
+		}
+	}
+	if cnxn.getObjectsConcurrency != -1 {
+		t.Fatalf("expected -1 after rejected values, got %d", cnxn.getObjectsConcurrency)
+	}
+}

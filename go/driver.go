@@ -256,6 +256,7 @@ const (
 
 	defaultQueryResultBufferSize    = 200
 	defaultQueryPrefetchConcurrency = 10
+	defaultGetObjectsConcurrency    = -1
 
 	AccessTokenEndpoint   = "https://accounts.google.com/o/oauth2/token"
 	AccessTokenServerName = "google.com"
@@ -323,6 +324,8 @@ const (
 	// an exact match lookup against the provided filters instead of trying to use
 	// regex wildcards.
 	OptionGetObjectsDisableWildcards = "bigquery.get_objects.disable_wildcards"
+
+	OptionGetObjectsConcurrency = "bigquery.connection.get_objects.concurrency"
 )
 
 var (

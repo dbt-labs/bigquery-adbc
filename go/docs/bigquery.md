@@ -157,6 +157,11 @@ The BigQuery driver supports using the [Storage Write API](https://docs.cloud.go
 
 ### Connection Options
 
+`bigquery.connection.get_objects.concurrency`
+: **Type:** integer (-1 or >= 1). **Default:** -1
+
+  The most projects, and the most datasets within each project, that `GetObjects` reads at once. -1 means no limit. Other values less than 1 are rejected with `INVALID_ARGUMENT`.
+
 `bigquery.get_objects.disable_wildcards`
 : **Type:** boolean. **Default:** false
 

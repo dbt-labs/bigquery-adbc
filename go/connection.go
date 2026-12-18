@@ -116,6 +116,7 @@ type connectionImpl struct {
 
 	getObjectsSkipTableMetadata bool
 	getObjectsDisableWildcards  bool
+	getObjectsConcurrency       int
 
 	client             *bigquery.Client
 	storageAuthOptions []option.ClientOption
@@ -979,6 +980,8 @@ func (c *connectionImpl) GetOption(ctx context.Context, key string) (string, err
 			return adbc.OptionValueEnabled, nil
 		}
 		return adbc.OptionValueDisabled, nil
+	case OptionGetObjectsConcurrency:
+		return strconv.Itoa(c.getObjectsConcurrency), nil
 	default:
 		return c.ConnectionImplBase.GetOption(ctx, key)
 	}
@@ -1084,7 +1087,7 @@ func (c *connectionImpl) SetOption(ctx context.Context, key string, value string
 		return parseBoolOption(key, value, &c.skipHiddenDatasets)
 	case OptionSkipQueryResultTables:
 		return parseBoolOption(key, value, &c.skipQueryResultTables)
-	case OptionQueryResultBufferSize, OptionQueryPrefetchConcurrency:
+	case OptionQueryResultBufferSize, OptionQueryPrefetchConcurrency, OptionGetObjectsConcurrency:
 		n, err := strconv.ParseInt(value, 10, 64)
 		if err != nil {
 			return adbc.Error{
@@ -1130,6 +1133,8 @@ func (c *connectionImpl) GetOptionInt(ctx context.Context, key string) (int64, e
 		return int64(c.resultRecordBufferSize), nil
 	case OptionQueryPrefetchConcurrency:
 		return int64(c.prefetchConcurrency), nil
+	case OptionGetObjectsConcurrency:
+		return int64(c.getObjectsConcurrency), nil
 	default:
 		return c.ConnectionImplBase.GetOptionInt(ctx, key)
 	}
@@ -1151,6 +1156,20 @@ func (c *connectionImpl) SetOptionInt(ctx context.Context, key string, value int
 			return err
 		}
 		c.prefetchConcurrency = v
+		return nil
+	case OptionGetObjectsConcurrency:
+		if value == defaultGetObjectsConcurrency {
+			c.getObjectsConcurrency = defaultGetObjectsConcurrency
+			return nil
+		}
+		v, err := validatePositiveIntOption(key, value, math.MaxInt)
+		if err != nil {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] invalid value for %s: %d (must be -1 or >= 1)", key, value),
+			}
+		}
+		c.getObjectsConcurrency = v
 		return nil
 	default:
 		return c.ConnectionImplBase.SetOptionInt(ctx, key, value)
@@ -2091,5 +2110,5 @@ func (c *connectionImpl) GetObjects(ctx context.Context, depth adbc.ObjectDepth,
 	for i, kind := range types {
 		types[i] = canonicalTableType(kind)
 	}
-	return driverbase.EnumerateObjects(ctx, c, c.Alloc, -1, depth, catalog, schema, table, column, types)
+	return driverbase.EnumerateObjects(ctx, c, c.Alloc, c.getObjectsConcurrency, depth, catalog, schema, table, column, types)
 }

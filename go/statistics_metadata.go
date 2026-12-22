@@ -55,17 +55,21 @@ func (q *queryResponseSchemaEnhancer) GetMetadata(m map[string]string) error {
 		// A promoted result gets the job ID from its job statistics instead.
 		addStringMetadata(m, MetadataKeyBigqueryQueryID, "", q.resp.QueryId)
 	}
-	addIntMetadata(m, "BIGQUERY:statistics:query:total_bytes_billed", "", q.resp.TotalBytesBilled)
-	addIntMetadata(m, "BIGQUERY:statistics:query:total_bytes_processed", "", q.resp.TotalBytesProcessed)
-	addBoolMetadata(m, "BIGQUERY:statistics:query:cache_hit", "", q.resp.CacheHit)
-	addIntMetadata(m, "BIGQUERY:statistics:query:num_dml_affected_rows", "", q.resp.NumDmlAffectedRows)
-	addTimeMillisMetadata(m, "BIGQUERY:statistics:creation_time", q.resp.CreationTime)
-	addTimeMillisMetadata(m, "BIGQUERY:statistics:start_time", q.resp.StartTime)
-	addTimeMillisMetadata(m, "BIGQUERY:statistics:end_time", q.resp.EndTime)
-	if err := addJSONMetadata(m, "BIGQUERY:statistics:session_info", "", q.resp.SessionInfo); err != nil {
+	// Keys match metadataFromJobStatistics so jobless and job results look alike.
+	addStringMetadata(m, "BIGQUERY:statistics:query:statement_type", "BIGQUERY:Statistics:Query:StatementType", q.resp.StatementType)
+	addIntMetadata(m, "BIGQUERY:statistics:query:total_bytes_billed", "BIGQUERY:Statistics:Query:TotalBytesBilled", q.resp.TotalBytesBilled)
+	addIntMetadata(m, "BIGQUERY:statistics:total_bytes_processed", "BIGQUERY:Statistics:TotalBytesProcessed", q.resp.TotalBytesProcessed)
+	addIntMetadata(m, "BIGQUERY:statistics:query:total_bytes_processed", "BIGQUERY:Statistics:Query:TotalBytesProcessed", q.resp.TotalBytesProcessed)
+	addBoolMetadata(m, "BIGQUERY:statistics:query:cache_hit", "BIGQUERY:Statistics:Query:CacheHit", q.resp.CacheHit)
+	addIntMetadata(m, "BIGQUERY:statistics:query:num_dml_affected_rows", "BIGQUERY:Statistics:Query:NumDMLAffectedRows", q.resp.NumDmlAffectedRows)
+	addIntMetadata(m, "BIGQUERY:statistics:query:slot_millis", "BIGQUERY:Statistics:Query:SlotMillis", q.resp.TotalSlotMs)
+	addTimeMillisMetadata(m, "BIGQUERY:statistics:creation_time", "BIGQUERY:Statistics:CreationTime", q.resp.CreationTime)
+	addTimeMillisMetadata(m, "BIGQUERY:statistics:start_time", "BIGQUERY:Statistics:StartTime", q.resp.StartTime)
+	addTimeMillisMetadata(m, "BIGQUERY:statistics:end_time", "BIGQUERY:Statistics:EndTime", q.resp.EndTime)
+	if err := addJSONMetadata(m, "BIGQUERY:statistics:session_info", "BIGQUERY:Statistics:SessionInfo", q.resp.SessionInfo); err != nil {
 		return err
 	}
-	if err := addJSONMetadata(m, "BIGQUERY:statistics:dml_stats", "", q.resp.DmlStats); err != nil {
+	if err := addJSONMetadata(m, "BIGQUERY:statistics:query:dml_stats", "BIGQUERY:Statistics:Query:DMLStats", q.resp.DmlStats); err != nil {
 		return err
 	}
 	return nil
@@ -166,12 +170,12 @@ func metadataFromJobStatistics(metadata map[string]string, stats *bigquery.JobSt
 	return nil
 }
 
-func addTimeMillisMetadata(metadata map[string]string, key string, millis int64) {
+func addTimeMillisMetadata(metadata map[string]string, key, legacyKey string, millis int64) {
 	if millis == 0 {
 		return
 	}
 	time := time.Unix(0, millis*int64(time.Millisecond))
-	addTimeMetadata(metadata, key, "", time)
+	addTimeMetadata(metadata, key, legacyKey, time)
 }
 
 func addTimeMetadata(metadata map[string]string, key, legacyKey string, value time.Time) {

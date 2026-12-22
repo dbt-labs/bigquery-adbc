@@ -300,6 +300,7 @@ func TestIntOptionsAcceptStringValues(t *testing.T) {
 			OptionQueryMaxBillingTier:      large,
 			OptionQueryMaxBytesBilled:      large,
 			OptionQueryJobTimeout:          large,
+			OptionQueryJobCreationTimeout:  large,
 			OptionQueryResultBufferSize:    bufferSize,
 			OptionQueryPrefetchConcurrency: large,
 		}},

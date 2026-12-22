@@ -15,6 +15,7 @@
 package bigquery
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -91,7 +92,8 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 	// If we use the optional job creation mode and it returns a job, we can and should skip creating a read session; instead we directly read from the default stream
 	var readRowsFastPath bool
 
-	if !query.DryRun && query.JobCreationMode != nil && *query.JobCreationMode == bigquery.JobCreationModeOptional {
+	// The fast path cannot run under a caller's job ID.
+	if st.jobID == "" && !query.DryRun && query.JobCreationMode != nil && *query.JobCreationMode == bigquery.JobCreationModeOptional {
 		// The behavior here is very muddled; the public API documentation doesn't really actually document much. Reference used instead:
 		// https://github.com/googleapis/google-cloud-python/blob/1857302d5c602087b9a782c62694c33013eb77ea/packages/google-cloud-bigquery/google/cloud/bigquery/table.py#L2306
 		resp, err := query.TryRead(ctx)
@@ -134,6 +136,9 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 		// no API response => fast path was not attempted, create a job below
 	}
 
+	if st.jobID != "" {
+		query.JobID = st.jobID
+	}
 	// N.B. this may assign a job ID. We can't do this above as assigning our own job ID disables the fast path
 	activeJob, err := st.beginJob(ctx, client, &query.JobIDConfig)
 	if err != nil {
@@ -143,11 +148,28 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 
 	if job == nil {
 		// we may already have a job if the fast path was attempted above
-		job, err = query.Run(ctx)
+		runCtx := ctx
+		if st.jobCreationTimeout > 0 {
+			var cancel context.CancelFunc
+			runCtx, cancel = context.WithTimeout(ctx, st.jobCreationTimeout)
+			defer cancel()
+		}
+		job, err = query.Run(runCtx)
+		if err != nil && ctx.Err() == nil && errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			// The caller may retry with this job ID, so finishJob must not
+			// cancel the job.
+			activeJob.markFinished()
+			return nil, nil, "", -1, adbc.Error{
+				Code:    adbc.StatusTimeout,
+				Msg:     fmt.Sprintf("[bq] job creation timed out after %s: %s", st.jobCreationTimeout, err),
+				Details: []adbc.ErrorDetail{&adbc.TextErrorDetail{Name: ErrorDetailJobCreationTimeoutJobID, Detail: query.JobID}},
+			}
+		}
 		// A 409 means an earlier attempt of this insert already created the
 		// job. The job ID is unique to this execution, so attach to it.
 		if apiErr, ok := errors.AsType[*googleapi.Error](err); ok && apiErr.Code == http.StatusConflict {
-			job, err = client.JobFromIDLocation(ctx, query.JobID, query.Location)
+			// jobs.insert defaults to client.Location, but this lookup does not.
+			job, err = client.JobFromIDLocation(ctx, query.JobID, cmp.Or(query.Location, client.Location))
 		}
 		if err != nil {
 			return nil, nil, "", -1, errToAdbcErr(adbc.StatusInternal, err, "run query")

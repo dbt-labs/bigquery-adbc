@@ -33,6 +33,7 @@ import (
 	"github.com/adbc-drivers/driverbase-go/driverbase"
 	"github.com/apache/arrow-adbc/go/adbc"
 	gax "github.com/googleapis/gax-go/v2"
+	"golang.org/x/sync/semaphore"
 	bqv2 "google.golang.org/api/bigquery/v2"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
@@ -121,6 +122,7 @@ func newFakeTablesConnection(t *testing.T, skipTableMetadata bool) (*connectionI
 		client:                      client,
 		tablesService:               svc,
 		getObjectsSkipTableMetadata: skipTableMetadata,
+		tableMetadataLimit:          semaphore.NewWeighted(tableMetadataConcurrency),
 	}, api
 }
 
@@ -137,7 +139,7 @@ func TestGetTablesForDBSchemaSkipTableMetadata(t *testing.T) {
 
 	// Default: one tables.get per listed table.
 	conn, api := newFakeTablesConnection(t, false)
-	want, err := conn.GetTablesForDBSchema(ctx, "p", "d", nil, nil, false)
+	want, err := conn.GetTablesForDBSchema(ctx, "p", "d", nil, nil, nil, false)
 	if err != nil {
 		t.Fatalf("GetTablesForDBSchema (default): %v", err)
 	}
@@ -147,7 +149,7 @@ func TestGetTablesForDBSchemaSkipTableMetadata(t *testing.T) {
 
 	// With the option: same names and types, tables.list only.
 	conn, api = newFakeTablesConnection(t, true)
-	got, err := conn.GetTablesForDBSchema(ctx, "p", "d", nil, nil, false)
+	got, err := conn.GetTablesForDBSchema(ctx, "p", "d", nil, nil, nil, false)
 	if err != nil {
 		t.Fatalf("GetTablesForDBSchema (skip metadata): %v", err)
 	}
@@ -176,12 +178,12 @@ func TestGetTablesForDBSchemaSkipTableMetadata(t *testing.T) {
 func TestGetTablesForDBSchemaSkipTableMetadataFilter(t *testing.T) {
 	conn, api := newFakeTablesConnection(t, true)
 	filter := "orders%"
-	got, err := conn.GetTablesForDBSchema(context.Background(), "p", "d", &filter, nil, false)
+	got, err := conn.GetTablesForDBSchema(context.Background(), "p", "d", &filter, nil, nil, false)
 	if err != nil {
 		t.Fatalf("GetTablesForDBSchema: %v", err)
 	}
 	gotTypes := tableTypes(got)
-	if len(gotTypes) != 3 || gotTypes["orders"] != "TABLE" || gotTypes["orders_v"] != "VIEW" || gotTypes["orders_mv"] != "MATERIALIZED_VIEW" {
+	if len(gotTypes) != 3 || gotTypes["orders"] != "TABLE" || gotTypes["orders_v"] != "VIEW" || gotTypes["orders_mv"] != "MATERIALIZED VIEW" {
 		t.Fatalf("unexpected filtered tables: %v", gotTypes)
 	}
 	if n := api.getCalls.Load(); n != 0 {
@@ -193,7 +195,7 @@ func TestGetTablesForDBSchemaSkipTableMetadataRetries(t *testing.T) {
 	useShortClientBackoff(t)
 	conn, api := newFakeTablesConnection(t, true)
 	api.failFirstList.Store(true)
-	got, err := conn.GetTablesForDBSchema(context.Background(), "p", "d", nil, nil, false)
+	got, err := conn.GetTablesForDBSchema(context.Background(), "p", "d", nil, nil, nil, false)
 	if err != nil {
 		t.Fatalf("GetTablesForDBSchema: %v", err)
 	}
@@ -205,7 +207,7 @@ func TestGetTablesForDBSchemaSkipTableMetadataRetries(t *testing.T) {
 // Columns still need the table schema, so the option does not apply.
 func TestGetTablesForDBSchemaSkipTableMetadataIgnoredWithColumns(t *testing.T) {
 	conn, api := newFakeTablesConnection(t, true)
-	if _, err := conn.GetTablesForDBSchema(context.Background(), "p", "d", nil, nil, true); err != nil {
+	if _, err := conn.GetTablesForDBSchema(context.Background(), "p", "d", nil, nil, nil, true); err != nil {
 		t.Fatalf("GetTablesForDBSchema: %v", err)
 	}
 	if got := api.getCalls.Load(); got != int32(len(api.tables)) {
@@ -474,7 +476,7 @@ func TestGetTablesForDBSchemaDisableWildcards(t *testing.T) {
 		} {
 			conn, _ := newFakeTablesConnection(t, skipTableMetadata)
 			conn.getObjectsDisableWildcards = true
-			got, err := conn.GetTablesForDBSchema(context.Background(), "p", "d", &filter, nil, false)
+			got, err := conn.GetTablesForDBSchema(context.Background(), "p", "d", &filter, nil, nil, false)
 			if err != nil {
 				t.Fatalf("%s (skip=%v): GetTablesForDBSchema: %v", filter, skipTableMetadata, err)
 			}
@@ -515,5 +517,33 @@ func TestGetObjectsDisableWildcardsOption(t *testing.T) {
 		if err := cnxn.SetOption(ctx, OptionGetObjectsDisableWildcards, v); err == nil {
 			t.Fatalf("expected error for %q", v)
 		}
+	}
+}
+
+func TestGetObjectsConcurrencyOption(t *testing.T) {
+	ctx := context.Background()
+	cnxn := &connectionImpl{getObjectsConcurrency: defaultGetObjectsConcurrency}
+	if got, err := cnxn.GetOptionInt(ctx, OptionGetObjectsConcurrency); err != nil || got != -1 {
+		t.Fatalf("expected default -1, got %d (%v)", got, err)
+	}
+	if err := cnxn.SetOption(ctx, OptionGetObjectsConcurrency, "4"); err != nil {
+		t.Fatalf("SetOption: %v", err)
+	}
+	if got, err := cnxn.GetOption(ctx, OptionGetObjectsConcurrency); err != nil || got != "4" {
+		t.Fatalf("expected 4, got %q (%v)", got, err)
+	}
+	if err := cnxn.SetOptionInt(ctx, OptionGetObjectsConcurrency, -1); err != nil {
+		t.Fatalf("SetOptionInt: %v", err)
+	}
+	if got, err := cnxn.GetOptionInt(ctx, OptionGetObjectsConcurrency); err != nil || got != -1 {
+		t.Fatalf("expected -1, got %d (%v)", got, err)
+	}
+	for _, v := range []string{"0", "-2", "abc"} {
+		if err := cnxn.SetOption(ctx, OptionGetObjectsConcurrency, v); err == nil {
+			t.Fatalf("expected error for %q", v)
+		}
+	}
+	if cnxn.getObjectsConcurrency != -1 {
+		t.Fatalf("expected -1 after rejected values, got %d", cnxn.getObjectsConcurrency)
 	}
 }

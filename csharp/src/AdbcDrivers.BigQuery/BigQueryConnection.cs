@@ -26,6 +26,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
@@ -43,6 +44,7 @@ using Google;
 using Google.Api.Gax;
 using Google.Apis.Auth.OAuth2;
 using Google.Apis.Bigquery.v2.Data;
+using Google.Apis.Json;
 using Google.Cloud.BigQuery.V2;
 
 namespace AdbcDrivers.BigQuery
@@ -54,8 +56,10 @@ namespace AdbcDrivers.BigQuery
     {
         readonly Dictionary<string, string> properties;
         readonly HttpClient httpClient;
+        private readonly ProxyConfiguration? _proxyConfiguration;
         private readonly object _clientTimeoutLock = new object();
         private string? _sessionId;
+        private bool _disposed;
         const string ClassName = nameof(BigQueryConnection);
         const string infoDriverName = "ADBC BigQuery Driver";
         const string infoVendorName = "BigQuery";
@@ -64,6 +68,15 @@ namespace AdbcDrivers.BigQuery
         private readonly FileActivityListener? _fileActivityListener;
 
         private readonly string infoDriverArrowVersion = BigQueryUtils.GetAssemblyVersion(typeof(IArrowArray));
+
+        // The universe domain is interpolated into service hostnames, so only accept a bare domain name.
+        private static readonly Regex UniverseDomainPattern = new Regex(
+            @"\A(?=.{1,253}\z)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+\z",
+            RegexOptions.CultureInvariant,
+            TimeSpan.FromMilliseconds(100));
+
+        private static readonly TimeSpan SearchPatternMatchTimeout = TimeSpan.FromSeconds(1);
+        private const int MaxSearchPatternLength = 4096;
 
         readonly AdbcInfoCode[] infoSupportedCodes = new[] {
             AdbcInfoCode.DriverName,
@@ -74,94 +87,136 @@ namespace AdbcDrivers.BigQuery
 
         public BigQueryConnection(IReadOnlyDictionary<string, string> properties) : base(properties)
         {
-            if (properties == null)
+            try
             {
-                this.properties = new Dictionary<string, string>();
-            }
-            else
-            {
-                this.properties = properties.ToDictionary(k => k.Key, v => v.Value);
-            }
+                if (properties == null)
+                {
+                    this.properties = new Dictionary<string, string>();
+                }
+                else
+                {
+                    this.properties = properties.ToDictionary(k => k.Key, v => v.Value);
+                }
 
-            TryInitTracerProvider(out _fileActivityListener);
+                if (this.properties.TryGetValue(BigQueryParameters.LargeDecimalsAsString, out string? sLargeDecimalsAsString) &&
+                    bool.TryParse(sLargeDecimalsAsString, out bool largeDecimalsAsString))
+                {
+                    this.properties[BigQueryParameters.LargeDecimalsAsString] = largeDecimalsAsString.ToString();
+                }
+                else if (sLargeDecimalsAsString != null)
+                {
+                    throw new ArgumentException($"The value '{sLargeDecimalsAsString}' for parameter '{BigQueryParameters.LargeDecimalsAsString}' is not a valid boolean.");
+                }
+                else
+                {
+                    this.properties[BigQueryParameters.LargeDecimalsAsString] = BigQueryConstants.TreatLargeDecimalAsString;
+                }
 
-            this.httpClient = new HttpClient();
+                if (this.properties.TryGetValue(BigQueryParameters.MaximumRetryAttempts, out string? sRetryAttempts) &&
+                    int.TryParse(sRetryAttempts, out int retries) && retries >= 0)
+                {
+                    MaxRetryAttempts = retries;
+                }
+                else if (sRetryAttempts != null)
+                {
+                    throw new ArgumentException($"The value '{sRetryAttempts}' for parameter '{BigQueryParameters.MaximumRetryAttempts}' is not a valid non-negative integer.");
+                }
 
-            if (this.properties.TryGetValue(AdbcOptions.Telemetry.TraceParent, out string? traceParent) &&
-                !string.IsNullOrWhiteSpace(traceParent))
-            {
-                this.SetTraceParent(traceParent);
-            }
+                if (this.properties.TryGetValue(BigQueryParameters.RetryDelayMs, out string? sRetryDelay) &&
+                    int.TryParse(sRetryDelay, out int delay) && delay >= 0)
+                {
+                    RetryDelayMs = delay;
+                }
+                else if (sRetryDelay != null)
+                {
+                    throw new ArgumentException($"The value '{sRetryDelay}' for parameter '{BigQueryParameters.RetryDelayMs}' is not a valid non-negative integer.");
+                }
 
-            if (this.properties.TryGetValue(BigQueryParameters.LargeDecimalsAsString, out string? sLargeDecimalsAsString) &&
-                bool.TryParse(sLargeDecimalsAsString, out bool largeDecimalsAsString))
-            {
-                this.properties[BigQueryParameters.LargeDecimalsAsString] = largeDecimalsAsString.ToString();
-            }
-            else if (sLargeDecimalsAsString != null)
-            {
-                throw new ArgumentException($"The value '{sLargeDecimalsAsString}' for parameter '{BigQueryParameters.LargeDecimalsAsString}' is not a valid boolean.");
-            }
-            else
-            {
-                this.properties[BigQueryParameters.LargeDecimalsAsString] = BigQueryConstants.TreatLargeDecimalAsString;
-            }
+                if (this.properties.TryGetValue(BigQueryParameters.DefaultClientLocation, out string? location) &&
+                    !string.IsNullOrEmpty(location) &&
+                    BigQueryConstants.ValidLocations.Any(l => l.Equals(location, StringComparison.OrdinalIgnoreCase)))
+                {
+                    DefaultClientLocation = location;
+                }
+                else if (location != null)
+                {
+                    throw new ArgumentException($"The value '{location}' for parameter '{BigQueryParameters.DefaultClientLocation}' is not a valid BigQuery location.");
+                }
 
-            if (this.properties.TryGetValue(BigQueryParameters.MaximumRetryAttempts, out string? sRetryAttempts) &&
-                int.TryParse(sRetryAttempts, out int retries) && retries >= 0)
-            {
-                MaxRetryAttempts = retries;
-            }
-            else if (sRetryAttempts != null)
-            {
-                throw new ArgumentException($"The value '{sRetryAttempts}' for parameter '{BigQueryParameters.MaximumRetryAttempts}' is not a valid non-negative integer.");
-            }
+                if (this.properties.TryGetValue(BigQueryParameters.GetQueryResultsOptionsTimeout, out string? sQueryResultsTimeout) &&
+                    int.TryParse(sQueryResultsTimeout, out int parsedQueryResultsTimeout) && parsedQueryResultsTimeout > 0)
+                {
+                    QueryResultsTimeout = TimeSpan.FromSeconds(parsedQueryResultsTimeout);
+                }
+                else if (sQueryResultsTimeout != null)
+                {
+                    throw new ArgumentException($"The value '{sQueryResultsTimeout}' for parameter '{BigQueryParameters.GetQueryResultsOptionsTimeout}' is not a valid positive integer.");
+                }
 
-            if (this.properties.TryGetValue(BigQueryParameters.RetryDelayMs, out string? sRetryDelay) &&
-                int.TryParse(sRetryDelay, out int delay) && delay >= 0)
-            {
-                RetryDelayMs = delay;
-            }
-            else if (sRetryDelay != null)
-            {
-                throw new ArgumentException($"The value '{sRetryDelay}' for parameter '{BigQueryParameters.RetryDelayMs}' is not a valid non-negative integer.");
-            }
+                if (this.properties.TryGetValue(BigQueryParameters.ClientTimeout, out string? sClientTimeout) &&
+                    int.TryParse(sClientTimeout, out int parsedClientTimeout) && parsedClientTimeout > 0)
+                {
+                    ClientTimeout = TimeSpan.FromSeconds(parsedClientTimeout);
+                }
+                else if (sClientTimeout != null)
+                {
+                    throw new ArgumentException($"The value '{sClientTimeout}' for parameter '{BigQueryParameters.ClientTimeout}' is not a valid positive integer.");
+                }
 
-            if (this.properties.TryGetValue(BigQueryParameters.DefaultClientLocation, out string? location) &&
-                !string.IsNullOrEmpty(location) &&
-                BigQueryConstants.ValidLocations.Any(l => l.Equals(location, StringComparison.OrdinalIgnoreCase)))
-            {
-                DefaultClientLocation = location;
-            }
-            else if (location != null)
-            {
-                throw new ArgumentException($"The value '{location}' for parameter '{BigQueryParameters.DefaultClientLocation}' is not a valid BigQuery location.");
-            }
+                if (this.properties.TryGetValue(BigQueryParameters.TestStorageEndpoint, out string? storageEndpoint) &&
+                    !string.IsNullOrEmpty(storageEndpoint))
+                {
+                    TestStorageEndpoint = storageEndpoint;
+                }
 
-            if (this.properties.TryGetValue(BigQueryParameters.GetQueryResultsOptionsTimeout, out string? sQueryResultsTimeout) &&
-                int.TryParse(sQueryResultsTimeout, out int parsedQueryResultsTimeout) && parsedQueryResultsTimeout > 0)
-            {
-                QueryResultsTimeout = TimeSpan.FromSeconds(parsedQueryResultsTimeout);
-            }
-            else if (sQueryResultsTimeout != null)
-            {
-                throw new ArgumentException($"The value '{sQueryResultsTimeout}' for parameter '{BigQueryParameters.GetQueryResultsOptionsTimeout}' is not a valid positive integer.");
-            }
+                if (this.properties.TryGetValue(BigQueryParameters.AllowUnknownUniverseDomain, out string? sAllowUnknown) &&
+                    bool.TryParse(sAllowUnknown, out bool allowUnknown))
+                {
+                    AllowUnknownUniverseDomain = allowUnknown;
+                }
 
-            if (this.properties.TryGetValue(BigQueryParameters.ClientTimeout, out string? sClientTimeout) &&
-                int.TryParse(sClientTimeout, out int parsedClientTimeout) && parsedClientTimeout > 0)
-            {
-                ClientTimeout = TimeSpan.FromSeconds(parsedClientTimeout);
-            }
-            else if (sClientTimeout != null)
-            {
-                throw new ArgumentException($"The value '{sClientTimeout}' for parameter '{BigQueryParameters.ClientTimeout}' is not a valid positive integer.");
-            }
+                if (this.properties.TryGetValue(BigQueryParameters.UniverseDomain, out string? universeDomain) &&
+                    !string.IsNullOrEmpty(universeDomain))
+                {
+                    if (!UniverseDomainPattern.IsMatch(universeDomain))
+                    {
+                        throw new ArgumentException($"The value '{universeDomain}' for parameter '{BigQueryParameters.UniverseDomain}' is not a valid domain name, such as 'googleapis.com' or 's3nsapis.fr'.");
+                    }
 
-            if (this.properties.TryGetValue(BigQueryParameters.TestStorageEndpoint, out string? storageEndpoint) &&
-                !string.IsNullOrEmpty(storageEndpoint))
+                    // Credentials are sent to hosts under the universe domain, so a spoofed domain would
+                    // capture them. Unknown domains have to be allowed explicitly by a second parameter.
+                    if (!BigQueryConstants.KnownUniverseDomains.Contains(universeDomain, StringComparer.OrdinalIgnoreCase) &&
+                        !AllowUnknownUniverseDomain)
+                    {
+                        throw new ArgumentException($"The value '{universeDomain}' for parameter '{BigQueryParameters.UniverseDomain}' is not a known universe domain ({string.Join(", ", BigQueryConstants.KnownUniverseDomains)}). Set '{BigQueryParameters.AllowUnknownUniverseDomain}' to 'true' to use it anyway.");
+                    }
+
+                    UniverseDomain = universeDomain;
+                }
+
+                _proxyConfiguration = ProxyManager.CreateProxyConfiguration(this.properties);
+
+                TryInitTracerProvider(out _fileActivityListener);
+
+                this.httpClient = ProxyManager.CreateHttpClient(_proxyConfiguration);
+
+                this.properties.TryGetValue(BigQueryParameters.CustomUserAgent, out string? customUserAgent);
+                DriverUserAgent = BigQueryUtils.GetDriverUserAgent(customUserAgent);
+                if (!this.httpClient.DefaultRequestHeaders.UserAgent.TryParseAdd(DriverUserAgent))
+                {
+                    this.httpClient.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", DriverUserAgent);
+                }
+
+                if (this.properties.TryGetValue(AdbcOptions.Telemetry.TraceParent, out string? traceParent) &&
+                    !string.IsNullOrWhiteSpace(traceParent))
+                {
+                    this.SetTraceParent(traceParent);
+                }
+            }
+            catch
             {
-                TestStorageEndpoint = storageEndpoint;
+                Dispose();
+                throw;
             }
         }
 
@@ -214,6 +269,33 @@ namespace AdbcDrivers.BigQuery
         internal bool IncludePublicProjectIds { get; private set; } = false;
 
         internal string? TestStorageEndpoint { get; private set; }
+
+        /// <summary>
+        /// The universe domain explicitly configured by the caller, or null to use the default.
+        /// </summary>
+        internal string? UniverseDomain { get; private set; }
+
+        internal bool AllowUnknownUniverseDomain { get; private set; }
+
+        internal string EffectiveUniverseDomain => UniverseDomain ?? BigQueryConstants.DefaultUniverseDomain;
+
+        /// <summary>
+        /// The Security Token Service endpoint of the effective universe, e.g. https://sts.s3nsapis.fr/v1/token.
+        /// </summary>
+        internal string StsTokenEndpoint => string.Format(
+            CultureInfo.InvariantCulture,
+            BigQueryConstants.StsTokenEndpointFormat,
+            EffectiveUniverseDomain);
+
+        internal ProxyConfiguration? ProxyConfiguration => _proxyConfiguration;
+
+        internal string DriverUserAgent { get; private set; }
+
+        internal string? BillingProjectId =>
+            this.properties.TryGetValue(BigQueryParameters.BillingProjectId, out string? billingProjectId) &&
+            !string.IsNullOrEmpty(billingProjectId)
+                ? billingProjectId
+                : null;
 
         internal string? ProjectId
         {
@@ -344,10 +426,14 @@ namespace AdbcDrivers.BigQuery
 
             lock (_clientTimeoutLock)
             {
-                TimeSpan currentTimeout = Client.Service.HttpClient.Timeout;
+                BigQueryClient? currentClient = Client;
+                if (currentClient == null)
+                    return;
+
+                TimeSpan currentTimeout = currentClient.Service.HttpClient.Timeout;
                 if (requiredTimeout > currentTimeout)
                 {
-                    Client.Service.HttpClient.Timeout = requiredTimeout;
+                    currentClient.Service.HttpClient.Timeout = requiredTimeout;
                     activity?.AddBigQueryTag("client.timeout.adjusted_for_statement_override", true);
                     activity?.AddBigQueryParameterTag(BigQueryParameters.ClientTimeout, requiredSeconds);
                 }
@@ -391,7 +477,8 @@ namespace AdbcDrivers.BigQuery
                 }
 
                 // the billing project can be null if it's not specified
-                if (this.properties.TryGetValue(BigQueryParameters.BillingProjectId, out billingProjectId))
+                billingProjectId = BillingProjectId;
+                if (billingProjectId != null)
                 {
                     activity?.AddBigQueryParameterTag((BigQueryParameters.BillingProjectId), billingProjectId);
                 }
@@ -430,18 +517,15 @@ namespace AdbcDrivers.BigQuery
 
                 SetCredential();
 
-                // When a billing/quota project is supplied explicitly, clear any quota project that may
-                // already be embedded on the credential (e.g. from a service account JSON's
-                // "quota_project_id" field). Otherwise the BigQuery client raises:
-                //     "x-goog-user-project header can only be added through the credential
-                //      or through the <Product>ClientBuilder"
-                // because both the credential and the builder would emit that header.
-                GoogleCredential? modifiedCredential = string.IsNullOrEmpty(billingProjectId) ? Credential : Credential?.CreateWithQuotaProject(null);
-
+                // BillingProjectId (when set) is applied directly to Credential in SetCredential()
+                // via CreateWithQuotaProject, so REST, Storage Read, and Storage Write clients all
+                // emit x-goog-user-project consistently without conflicting builder/credential
+                // QuotaProject settings.
                 BigQueryClientBuilder bigQueryClientBuilder = new BigQueryClientBuilder()
                 {
-                    QuotaProject = billingProjectId,
-                    GoogleCredential = modifiedCredential
+                    GoogleCredential = Credential,
+                    HttpClientFactory = ProxyManager.CreateHttpClientFactory(_proxyConfiguration),
+                    ApplicationName = DriverUserAgent
                 };
 
                 bigQueryClientBuilder.ProjectId = !string.IsNullOrEmpty(billingProjectId) ? billingProjectId : projectId;
@@ -450,6 +534,13 @@ namespace AdbcDrivers.BigQuery
                     !string.IsNullOrEmpty(testRestEndpoint))
                 {
                     bigQueryClientBuilder.BaseUri = $"http://{testRestEndpoint}/bigquery/v2/";
+                }
+                else if (UniverseDomain != null)
+                {
+                    // Builds the base URI as https://bigquery.{universe}/ and requires the credential
+                    // to belong to the same universe (see SetCredential).
+                    bigQueryClientBuilder.UniverseDomain = UniverseDomain;
+                    activity?.AddBigQueryParameterTag(BigQueryParameters.UniverseDomain, UniverseDomain);
                 }
 
                 if (!string.IsNullOrEmpty(DefaultClientLocation))
@@ -472,12 +563,31 @@ namespace AdbcDrivers.BigQuery
 
                 BigQueryClient client = bigQueryClientBuilder.Build();
 
-                if (clientTimeout.HasValue)
+                try
                 {
-                    client.Service.HttpClient.Timeout = clientTimeout.Value;
+                    if (clientTimeout.HasValue)
+                    {
+                        client.Service.HttpClient.Timeout = clientTimeout.Value;
+                    }
+                }
+                catch
+                {
+                    client.Dispose();
+                    throw;
                 }
 
-                Client = client;
+                BigQueryClient? previousClient;
+                lock (_clientTimeoutLock)
+                {
+                    previousClient = Client;
+                    Client = client;
+                }
+
+                if (!ReferenceEquals(previousClient, client))
+                {
+                    previousClient?.Dispose();
+                }
+
                 return client;
             }, ClassName + "." + nameof(Open));
         }
@@ -518,6 +628,14 @@ namespace AdbcDrivers.BigQuery
                     }
                 }
 
+                if (!authenticationType.Equals(BigQueryConstants.EntraIdAuthenticationType, StringComparison.OrdinalIgnoreCase) &&
+                    this.properties.TryGetValue(BigQueryParameters.ServiceAccountImpersonationEmail, out string? impersonationEmail) &&
+                    !string.IsNullOrEmpty(impersonationEmail))
+                {
+                    throw new ArgumentException(
+                        $"The '{BigQueryParameters.ServiceAccountImpersonationEmail}' parameter is only supported when '{BigQueryParameters.AuthenticationType}' is '{BigQueryConstants.EntraIdAuthenticationType}'.");
+                }
+
                 if (!string.IsNullOrEmpty(authenticationType) && authenticationType.Equals(BigQueryConstants.UserAuthenticationType, StringComparison.OrdinalIgnoreCase))
                 {
                     if (!this.properties.TryGetValue(BigQueryParameters.ClientId, out clientId))
@@ -539,7 +657,8 @@ namespace AdbcDrivers.BigQuery
                     if (!this.properties.TryGetValue(BigQueryParameters.AudienceUri, out audienceUri))
                         throw new ArgumentException($"The {BigQueryParameters.AudienceUri} parameter is not present");
 
-                    Credential = ApplyScopes(GoogleCredential.FromAccessToken(TradeEntraIdTokenForBigQueryToken(audienceUri, accessToken)));
+                    Credential = ApplyScopes(GoogleCredential.FromAccessToken(
+                        ImpersonateIfRequested(TradeEntraIdTokenForBigQueryToken(audienceUri, accessToken, activity), activity)));
                 }
                 else if (!string.IsNullOrEmpty(authenticationType) && authenticationType.Equals(BigQueryConstants.ServiceAccountAuthenticationType, StringComparison.OrdinalIgnoreCase))
                 {
@@ -548,42 +667,265 @@ namespace AdbcDrivers.BigQuery
                     if (!this.properties.TryGetValue(BigQueryParameters.JsonCredential, out json))
                         throw new ArgumentException($"The {BigQueryParameters.JsonCredential} parameter is not present");
 
-                    Credential = ApplyScopes(GoogleCredential.FromJson(json));
+                    Credential = ApplyScopes(CreateServiceAccountCredential(json));
                 }
                 else if (!string.IsNullOrEmpty(authenticationType) && authenticationType.Equals(BigQueryConstants.MockAuthenticationType, StringComparison.OrdinalIgnoreCase))
                 {
-                    Credential = ApplyScopes(GoogleCredential.FromAccessToken("mock-token"));
+                    // Tests can set an access token to observe which credentials a request used.
+                    if (!this.properties.TryGetValue(BigQueryParameters.AccessToken, out accessToken) || string.IsNullOrEmpty(accessToken))
+                    {
+                        accessToken = "mock-token";
+                    }
+                    Credential = ApplyScopes(GoogleCredential.FromAccessToken(accessToken));
                 }
                 else
                 {
                     throw new ArgumentException($"{authenticationType} is not a valid authenticationType");
                 }
+
+                // The client libraries reject a credential whose universe differs from the client's.
+                // Credentials built from an access token default to googleapis.com, so move them to the
+                // configured universe. JSON credentials issued for that universe already match.
+                if (UniverseDomain != null &&
+                    !string.Equals(Credential.GetUniverseDomain(), UniverseDomain, StringComparison.OrdinalIgnoreCase))
+                {
+                    Credential = Credential.CreateWithUniverseDomain(UniverseDomain);
+                }
+
+                Google.Apis.Http.HttpClientFactory? proxyHttpClientFactory = ProxyManager.CreateHttpClientFactory(_proxyConfiguration);
+                if (proxyHttpClientFactory != null)
+                {
+                    Credential = Credential.CreateWithHttpClientFactory(proxyHttpClientFactory);
+                }
+
+                // When adbc.bigquery.billing_project_id is supplied explicitly, apply it directly
+                // to the credential (overriding any quota_project_id embedded in a JSON key) so
+                // REST (BigQueryClient), Storage Read (BigQueryReadClient), and Storage Write
+                // (BigQueryWriteClient) all emit x-goog-user-project consistently.
+                if (BillingProjectId != null)
+                {
+                    Credential = Credential.CreateWithQuotaProject(BillingProjectId);
+                }
             }, ClassName + "." + nameof(SetCredential));
         }
 
+        private static readonly HashSet<string> s_immutableConnectionOptions = new HashSet<string>(StringComparer.Ordinal)
+        {
+            BigQueryParameters.AllowLargeResults,
+            BigQueryParameters.AllowUnknownUniverseDomain,
+            BigQueryParameters.AudienceUri,
+            BigQueryParameters.AuthenticationType,
+            BigQueryParameters.BillingProjectId,
+            BigQueryParameters.CatalogName,
+            BigQueryParameters.ClientId,
+            BigQueryParameters.ClientSecret,
+            BigQueryParameters.ClientTimeout,
+            BigQueryParameters.CreateLargeResultsDataset,
+            BigQueryParameters.CustomUserAgent,
+            BigQueryParameters.DefaultClientLocation,
+            BigQueryParameters.EvaluationKind,
+            BigQueryParameters.GetQueryResultsOptionsTimeout,
+            BigQueryParameters.IncludeConstraintsWithGetObjects,
+            BigQueryParameters.IncludePublicProjectId,
+            BigQueryParameters.IngestFormat,
+            BigQueryParameters.IngestGrpcCompression,
+            BigQueryParameters.IngestMaxInFlightBatches,
+            BigQueryParameters.IsMetadataCommand,
+            BigQueryParameters.JsonCredential,
+            BigQueryParameters.LargeDecimalsAsString,
+            BigQueryParameters.LargeResultsDataset,
+            BigQueryParameters.LargeResultsDestinationTable,
+            BigQueryParameters.MaxFetchConcurrency,
+            BigQueryParameters.MaximumRetryAttempts,
+            BigQueryParameters.ProjectId,
+            BigQueryParameters.ProxyHost,
+            BigQueryParameters.ProxyPassword,
+            BigQueryParameters.ProxyPort,
+            BigQueryParameters.ProxyProtocol,
+            BigQueryParameters.ProxyUser,
+            BigQueryParameters.RefreshToken,
+            BigQueryParameters.RetryDelayMs,
+            BigQueryParameters.SchemaName,
+            BigQueryParameters.Scopes,
+            BigQueryParameters.ServiceAccountImpersonationEmail,
+            BigQueryParameters.StatementIndex,
+            BigQueryParameters.StatementType,
+            BigQueryParameters.TableName,
+            BigQueryParameters.TestRestEndpoint,
+            BigQueryParameters.TestStorageEndpoint,
+            BigQueryParameters.UniverseDomain,
+            BigQueryParameters.UseJobCreationMode,
+            BigQueryParameters.UseLastStatement,
+            BigQueryParameters.UseLegacySQL,
+            ListenersOptions.Exporter,
+            ListenersOptions.AdbcFile.Location,
+            ListenersOptions.AdbcFile.MaxTraceFileSizeKb,
+            ListenersOptions.AdbcFile.MaxTraceFiles,
+        };
+
         public override void SetOption(string key, string value)
         {
+            if (key == null)
+            {
+                throw new ArgumentNullException(nameof(key));
+            }
+
             this.TraceActivity(activity =>
             {
-                this.properties[key] = value;
-
                 switch (key)
                 {
                     case BigQueryParameters.AccessToken:
+                        if (!this.properties.TryGetValue(BigQueryParameters.AuthenticationType, out string? authType) ||
+                            (!authType.Equals(BigQueryConstants.EntraIdAuthenticationType, StringComparison.OrdinalIgnoreCase) &&
+                             !authType.Equals(BigQueryConstants.MockAuthenticationType, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            throw new AdbcException(
+                                $"Option '{key}' is only supported for '{BigQueryConstants.EntraIdAuthenticationType}' authentication.",
+                                AdbcStatusCode.InvalidState);
+                        }
+
                         // Don't log the access token value, but do log that it was set
                         activity?.AddTag(key + ".set", "***");
-                        UpdateClientToken();
+                        bool hadPreviousToken = this.properties.TryGetValue(key, out string? previousToken);
+                        this.properties[key] = value;
+                        try
+                        {
+                            UpdateClientToken();
+                        }
+                        catch
+                        {
+                            if (hadPreviousToken)
+                            {
+                                this.properties[key] = previousToken!;
+                            }
+                            else
+                            {
+                                this.properties.Remove(key);
+                            }
+                            throw;
+                        }
                         break;
                     case AdbcOptions.Telemetry.TraceParent:
                         activity?.AddTag(key + ".set", value);
+                        this.properties[key] = value;
                         SetTraceParent(string.IsNullOrWhiteSpace(value) ? null : value);
                         break;
-                    default:
-                        // TODO: Validate other options as they are set and throw if they are invalid
-                        // (for example, if the user tries to set a non-integer value for ClientTimeout)
+                    case AdbcOptions.Connection.Autocommit:
+                        bool autoCommit;
+                        try
+                        {
+                            autoCommit = AdbcOptions.GetEnabled(value);
+                        }
+                        catch (NotSupportedException ex)
+                        {
+                            throw new AdbcException(
+                                $"Unsupported value '{value}' for option '{key}'.",
+                                AdbcStatusCode.InvalidArgument,
+                                ex);
+                        }
+                        activity?.AddTag(key + ".set", autoCommit);
+                        AutoCommit = autoCommit;
                         break;
+                    default:
+                        if (s_immutableConnectionOptions.Contains(key))
+                        {
+                            throw new AdbcException(
+                                $"Option '{key}' cannot be set after the connection is created. Pass it to {nameof(BigQueryDriver)}.{nameof(BigQueryDriver.Open)} or {nameof(BigQueryDatabase)}.{nameof(BigQueryDatabase.Connect)}.",
+                                AdbcStatusCode.InvalidState);
+                        }
+                        throw AdbcException.NotImplemented(
+                            $"Option '{key}' is not supported by {nameof(BigQueryConnection)}.{nameof(SetOption)}.");
                 }
             }, ClassName + "." + nameof(SetOption));
+        }
+
+        /// <summary>
+        /// Parses and validates a service account JSON credential before constructing a
+        /// <see cref="GoogleCredential"/>. Only <c>service_account</c> credentials are accepted,
+        /// preventing <c>external_account</c> or other credential types from accessing local files
+        /// or internal metadata endpoints.
+        /// </summary>
+        private GoogleCredential CreateServiceAccountCredential(string? json)
+        {
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                throw new ArgumentException($"The {BigQueryParameters.JsonCredential} parameter cannot be null or empty.");
+            }
+
+            JsonCredentialParameters? parameters;
+            try
+            {
+                parameters = NewtonsoftJsonSerializer.Instance.Deserialize<JsonCredentialParameters>(json);
+            }
+            catch (Exception ex)
+            {
+                throw new ArgumentException($"The {BigQueryParameters.JsonCredential} parameter is not valid JSON.", ex);
+            }
+
+            if (parameters == null)
+            {
+                throw new ArgumentException($"The {BigQueryParameters.JsonCredential} parameter is not valid JSON.");
+            }
+
+            if (!string.Equals(parameters.Type, JsonCredentialParameters.ServiceAccountCredentialType, StringComparison.Ordinal))
+            {
+                throw new ArgumentException(
+                    $"Unsupported credential type in '{BigQueryParameters.JsonCredential}'. Only '{JsonCredentialParameters.ServiceAccountCredentialType}' credentials are supported for '{BigQueryConstants.ServiceAccountAuthenticationType}' authentication.");
+            }
+
+            ValidateServiceAccountTokenUri(parameters.TokenUri, EffectiveUniverseDomain, AllowUnknownUniverseDomain);
+
+            return GoogleCredential.FromJsonParameters(parameters);
+        }
+
+        internal static void ValidateServiceAccountTokenUri(
+            string? tokenUri,
+            string effectiveUniverseDomain,
+            bool allowUnknownUniverseDomain)
+        {
+            if (tokenUri == null || tokenUri.Length == 0)
+            {
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(tokenUri) ||
+                !Uri.TryCreate(tokenUri, UriKind.Absolute, out Uri? uri) ||
+                !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+                !string.IsNullOrEmpty(uri.UserInfo) ||
+                !string.IsNullOrEmpty(uri.Query) ||
+                !string.IsNullOrEmpty(uri.Fragment))
+            {
+                throw new ArgumentException(
+                    $"The 'token_uri' in '{BigQueryParameters.JsonCredential}' must be a valid HTTPS URL.");
+            }
+
+            if (allowUnknownUniverseDomain)
+            {
+                return;
+            }
+
+            if (!uri.IsDefaultPort)
+            {
+                throw new ArgumentException(
+                    $"The 'token_uri' in '{BigQueryParameters.JsonCredential}' is not an expected Google OAuth2 token endpoint for universe domain '{effectiveUniverseDomain}'.");
+            }
+
+            string expectedOAuthHost = $"oauth2.{effectiveUniverseDomain}";
+            bool isExpectedUniverseTokenEndpoint =
+                string.Equals(uri.Host, expectedOAuthHost, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(uri.AbsolutePath, "/token", StringComparison.Ordinal);
+
+            bool isDefaultLegacyTokenEndpoint =
+                string.Equals(effectiveUniverseDomain, BigQueryConstants.DefaultUniverseDomain, StringComparison.OrdinalIgnoreCase) &&
+                Uri.TryCreate(BigQueryConstants.TokenEndpoint, UriKind.Absolute, out Uri? legacyUri) &&
+                string.Equals(uri.Host, legacyUri.Host, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(uri.AbsolutePath, legacyUri.AbsolutePath, StringComparison.Ordinal);
+
+            if (!isExpectedUniverseTokenEndpoint && !isDefaultLegacyTokenEndpoint)
+            {
+                throw new ArgumentException(
+                    $"The 'token_uri' in '{BigQueryParameters.JsonCredential}' is not an expected Google OAuth2 token endpoint for universe domain '{effectiveUniverseDomain}'.");
+            }
         }
 
         /// <summary>
@@ -606,6 +948,32 @@ namespace AdbcDrivers.BigQuery
             }
 
             return credential;
+        }
+
+        /// <summary>
+        /// Applies service account impersonation to an already-federated token when the caller asked
+        /// for it, so BigQuery grants can live on a shared service account rather than each user.
+        /// </summary>
+        internal string? ImpersonateIfRequested(string? federatedToken, Activity? activity)
+        {
+            this.properties.TryGetValue(BigQueryParameters.ServiceAccountImpersonationEmail, out string? impersonationEmail);
+
+            // Deliberately IsNullOrEmpty: a whitespace value must reach validation, not opt out.
+            if (string.IsNullOrEmpty(impersonationEmail) || string.IsNullOrEmpty(federatedToken))
+            {
+                return federatedToken;
+            }
+
+            this.properties.TryGetValue(BigQueryParameters.Scopes, out string? scopes);
+
+            // generateAccessToken takes one array element per scope; joining them would be sent as
+            // a single malformed scope.
+            string[] scopeList = string.IsNullOrWhiteSpace(scopes)
+                ? new[] { BigQueryConstants.EntraIdScope }
+                : scopes!.Split(',').Select(x => x.Trim()).Where(x => x.Length > 0).ToArray();
+
+            return WorkloadIdentityFederation.ImpersonateServiceAccount(
+                this.httpClient, impersonationEmail!, scopeList, federatedToken!, activity);
         }
 
         public override IArrowArrayStream GetInfo(IReadOnlyList<AdbcInfoCode> codes)
@@ -764,7 +1132,7 @@ namespace AdbcDrivers.BigQuery
         internal void UpdateClientToken()
         {
             // there isn't a way to set the credentials, just need to open a new client
-            Client = Open();
+            Open();
         }
 
         /// <summary>
@@ -886,7 +1254,8 @@ namespace AdbcDrivers.BigQuery
             {
                 StringArray.Builder catalogNameBuilder = new StringArray.Builder();
                 List<IArrowArray?> catalogDbSchemasValues = new List<IArrowArray?>();
-                string catalogRegexp = PatternToRegEx(catalogPattern);
+                Regex? catalogRegex = CreateSearchPatternRegex(catalogPattern);
+                Regex? dbSchemaRegex = depth == GetObjectsDepth.Catalogs ? null : CreateSearchPatternRegex(dbSchemaPattern);
                 PagedEnumerable<ProjectList, CloudProject>? catalogs;
                 List<string> projectIds = new List<string>();
 
@@ -910,7 +1279,7 @@ namespace AdbcDrivers.BigQuery
 
                 foreach (string projectId in projectIds)
                 {
-                    if (Regex.IsMatch(projectId, catalogRegexp, RegexOptions.IgnoreCase))
+                    if (IsSearchPatternMatch(catalogRegex, projectId))
                     {
                         catalogNameBuilder.Append(projectId);
 
@@ -921,7 +1290,7 @@ namespace AdbcDrivers.BigQuery
                         else
                         {
                             catalogDbSchemasValues.Add(GetDbSchemas(
-                                depth, projectId, dbSchemaPattern,
+                                depth, projectId, dbSchemaRegex,
                                 tableNamePattern, tableTypes, columnNamePattern));
                         }
                     }
@@ -942,7 +1311,7 @@ namespace AdbcDrivers.BigQuery
         private StructArray GetDbSchemas(
             GetObjectsDepth depth,
             string catalog,
-            string? dbSchemaPattern,
+            Regex? dbSchemaRegex,
             string? tableNamePattern,
             IReadOnlyList<string>? tableTypes,
             string? columnNamePattern)
@@ -953,8 +1322,6 @@ namespace AdbcDrivers.BigQuery
                 List<IArrowArray?> dbSchemaTablesValues = new List<IArrowArray?>();
                 ArrowBuffer.BitmapBuilder nullBitmapBuffer = new ArrowBuffer.BitmapBuilder();
                 int length = 0;
-
-                string dbSchemaRegexp = PatternToRegEx(dbSchemaPattern);
 
                 Func<Task<PagedEnumerable<DatasetList, BigQueryDataset>?>> func = () => Task.Run(() =>
                 {
@@ -968,7 +1335,7 @@ namespace AdbcDrivers.BigQuery
                 {
                     foreach (BigQueryDataset schema in schemas)
                     {
-                        if (Regex.IsMatch(schema.Reference.DatasetId, dbSchemaRegexp, RegexOptions.IgnoreCase))
+                        if (IsSearchPatternMatch(dbSchemaRegex, schema.Reference.DatasetId))
                         {
                             dbSchemaNameBuilder.Append(schema.Reference.DatasetId);
                             length++;
@@ -1021,27 +1388,34 @@ namespace AdbcDrivers.BigQuery
                 int length = 0;
 
                 string query = string.Format("SELECT * FROM `{0}`.`{1}`.INFORMATION_SCHEMA.TABLES",
-                    Sanitize(catalog), Sanitize(dbSchema));
+                    SanitizeIdentifier(catalog), SanitizeIdentifier(dbSchema));
+
+                List<BigQueryParameter> parameters = new List<BigQueryParameter>();
+                List<string> predicates = new List<string>();
 
                 if (tableNamePattern != null)
                 {
-                    query = string.Concat(query, string.Format(" WHERE table_name LIKE '{0}'", Sanitize(tableNamePattern)));
-                    if (tableTypes?.Count > 0)
-                    {
-                        IEnumerable<string> sanitizedTypes = tableTypes.Select(x => Sanitize(x));
-                        query = string.Concat(query, string.Format(" AND table_type IN ('{0}')", string.Join("', '", sanitizedTypes).ToUpper()));
-                    }
-                }
-                else
-                {
-                    if (tableTypes?.Count > 0)
-                    {
-                        IEnumerable<string> sanitizedTypes = tableTypes.Select(x => Sanitize(x));
-                        query = string.Concat(query, string.Format(" WHERE table_type IN ('{0}')", string.Join("', '", sanitizedTypes).ToUpper()));
-                    }
+                    predicates.Add("table_name LIKE @tableNamePattern");
+                    parameters.Add(new BigQueryParameter("tableNamePattern", BigQueryDbType.String, EscapeLikePattern(tableNamePattern)));
                 }
 
-                BigQueryResults? result = ExecuteQuery(query, parameters: null);
+                if (tableTypes?.Count > 0)
+                {
+                    // IN UNNEST rather than IN, because BigQuery does not expand a single array
+                    // parameter into an IN list.
+                    predicates.Add("table_type IN UNNEST(@tableTypes)");
+                    parameters.Add(new BigQueryParameter("tableTypes", BigQueryDbType.Array, tableTypes.Select(x => x.ToUpperInvariant()).ToList())
+                    {
+                        ArrayElementType = BigQueryDbType.String,
+                    });
+                }
+
+                if (predicates.Count > 0)
+                {
+                    query = string.Concat(query, " WHERE ", string.Join(" AND ", predicates));
+                }
+
+                BigQueryResults? result = ExecuteQuery(query, parameters);
 
                 if (result != null)
                 {
@@ -1127,15 +1501,21 @@ namespace AdbcDrivers.BigQuery
                 ArrowBuffer.BitmapBuilder nullBitmapBuffer = new ArrowBuffer.BitmapBuilder();
                 int length = 0;
 
-                string query = string.Format("SELECT * FROM `{0}`.`{1}`.INFORMATION_SCHEMA.COLUMNS WHERE table_name = '{2}'",
-                    Sanitize(catalog), Sanitize(dbSchema), Sanitize(table));
+                string query = string.Format("SELECT * FROM `{0}`.`{1}`.INFORMATION_SCHEMA.COLUMNS WHERE table_name = @tableName",
+                    SanitizeIdentifier(catalog), SanitizeIdentifier(dbSchema));
+
+                List<BigQueryParameter> parameters = new List<BigQueryParameter>
+                {
+                    new BigQueryParameter("tableName", BigQueryDbType.String, table),
+                };
 
                 if (columnNamePattern != null)
                 {
-                    query = string.Concat(query, string.Format("AND column_name LIKE '{0}'", Sanitize(columnNamePattern)));
+                    query = string.Concat(query, " AND column_name LIKE @columnNamePattern");
+                    parameters.Add(new BigQueryParameter("columnNamePattern", BigQueryDbType.String, EscapeLikePattern(columnNamePattern)));
                 }
 
-                BigQueryResults? result = ExecuteQuery(query, parameters: null);
+                BigQueryResults? result = ExecuteQuery(query, parameters);
 
                 if (result != null)
                 {
@@ -1229,10 +1609,13 @@ namespace AdbcDrivers.BigQuery
                 ArrowBuffer.BitmapBuilder nullBitmapBuffer = new ArrowBuffer.BitmapBuilder();
                 int length = 0;
 
-                string query = string.Format("SELECT * FROM `{0}`.`{1}`.INFORMATION_SCHEMA.TABLE_CONSTRAINTS WHERE table_name = '{2}'",
-                   Sanitize(catalog), Sanitize(dbSchema), Sanitize(table));
+                string query = string.Format("SELECT * FROM `{0}`.`{1}`.INFORMATION_SCHEMA.TABLE_CONSTRAINTS WHERE table_name = @tableName",
+                   SanitizeIdentifier(catalog), SanitizeIdentifier(dbSchema));
 
-                BigQueryResults? result = ExecuteQuery(query, parameters: null);
+                BigQueryResults? result = ExecuteQuery(query, new List<BigQueryParameter>
+                {
+                    new BigQueryParameter("tableName", BigQueryDbType.String, table),
+                });
 
                 if (result != null)
                 {
@@ -1293,12 +1676,16 @@ namespace AdbcDrivers.BigQuery
         {
             return this.TraceActivity(activity =>
             {
-                string query = string.Format("SELECT * FROM `{0}`.`{1}`.INFORMATION_SCHEMA.KEY_COLUMN_USAGE WHERE table_name = '{2}' AND constraint_name = '{3}' ORDER BY ordinal_position",
-               Sanitize(catalog), Sanitize(dbSchema), Sanitize(table), Sanitize(constraintName));
+                string query = string.Format("SELECT * FROM `{0}`.`{1}`.INFORMATION_SCHEMA.KEY_COLUMN_USAGE WHERE table_name = @tableName AND constraint_name = @constraintName ORDER BY ordinal_position",
+               SanitizeIdentifier(catalog), SanitizeIdentifier(dbSchema));
 
                 StringArray.Builder constraintColumnNamesBuilder = new StringArray.Builder();
 
-                BigQueryResults? result = ExecuteQuery(query, parameters: null);
+                BigQueryResults? result = ExecuteQuery(query, new List<BigQueryParameter>
+                {
+                    new BigQueryParameter("tableName", BigQueryDbType.String, table),
+                    new BigQueryParameter("constraintName", BigQueryDbType.String, constraintName),
+                });
 
                 if (result != null)
                 {
@@ -1328,10 +1715,13 @@ namespace AdbcDrivers.BigQuery
                 ArrowBuffer.BitmapBuilder nullBitmapBuffer = new ArrowBuffer.BitmapBuilder();
                 int length = 0;
 
-                string query = string.Format("SELECT * FROM `{0}`.`{1}`.INFORMATION_SCHEMA.CONSTRAINT_COLUMN_USAGE WHERE constraint_name = '{2}'",
-                   Sanitize(catalog), Sanitize(dbSchema), Sanitize(constraintName));
+                string query = string.Format("SELECT * FROM `{0}`.`{1}`.INFORMATION_SCHEMA.CONSTRAINT_COLUMN_USAGE WHERE constraint_name = @constraintName",
+                   SanitizeIdentifier(catalog), SanitizeIdentifier(dbSchema));
 
-                BigQueryResults? result = ExecuteQuery(query, parameters: null);
+                BigQueryResults? result = ExecuteQuery(query, new List<BigQueryParameter>
+                {
+                    new BigQueryParameter("constraintName", BigQueryDbType.String, constraintName),
+                });
 
                 if (result != null)
                 {
@@ -1369,17 +1759,110 @@ namespace AdbcDrivers.BigQuery
             }, ClassName + "." + nameof(GetConstraintsUsage));
         }
 
-        private string PatternToRegEx(string? pattern)
+        /// <summary>
+        /// Translates an ADBC search pattern into an equivalent regular expression, for the
+        /// catalog and dataset patterns that are matched client-side against listing results
+        /// rather than server-side by a SQL LIKE.
+        /// </summary>
+        /// <remarks>
+        /// Only "%" and "_" carry meaning in an ADBC search pattern; every other character is
+        /// literal, so each one is escaped rather than passed through to the regex engine. The
+        /// match is case-sensitive so that these patterns behave the same way as the table and
+        /// column patterns, which reach BigQuery as a case-sensitive LIKE.
+        /// </remarks>
+        internal static string PatternToRegEx(string? pattern)
         {
             if (pattern == null)
                 return ".*";
 
-            StringBuilder builder = new StringBuilder("(?i)^");
-            string convertedPattern = pattern.Replace("_", ".").Replace("%", ".*");
-            builder.Append(convertedPattern);
-            builder.Append("$");
+            if (pattern.Length > MaxSearchPatternLength)
+            {
+                throw new AdbcException($"Search pattern exceeds the maximum allowed length of {MaxSearchPatternLength} characters.", AdbcStatusCode.InvalidArgument);
+            }
+
+            List<string> segments = new List<string>();
+            StringBuilder segment = new StringBuilder();
+            int i = 0;
+
+            while (i < pattern.Length)
+            {
+                if (pattern[i] == '%' || pattern[i] == '_')
+                {
+                    // Collapse contiguous '%'/'_' runs into m dots + one '%' to avoid redundant '.*' loops.
+                    int underscores = 0;
+                    bool hasPercent = false;
+
+                    while (i < pattern.Length && (pattern[i] == '%' || pattern[i] == '_'))
+                    {
+                        if (pattern[i] == '_')
+                            underscores++;
+                        else
+                            hasPercent = true;
+                        i++;
+                    }
+
+                    if (underscores == 1)
+                        segment.Append('.');
+                    else if (underscores > 1)
+                        segment.Append(".{").Append(underscores.ToString(CultureInfo.InvariantCulture)).Append('}');
+
+                    if (hasPercent)
+                    {
+                        segments.Add(segment.ToString());
+                        segment.Clear();
+                    }
+                }
+                else
+                {
+                    int literalStart = i;
+                    while (i < pattern.Length && pattern[i] != '%' && pattern[i] != '_')
+                        i++;
+
+                    segment.Append(Regex.Escape(pattern.Substring(literalStart, i - literalStart)));
+                }
+            }
+
+            segments.Add(segment.ToString());
+
+            // (?s) lets '.' match newlines like SQL LIKE; \z anchors strictly to end of string.
+            StringBuilder builder = new StringBuilder(@"(?s)\A");
+            builder.Append(segments[0]);
+
+            if (segments.Count > 1)
+            {
+                // Atomic groups prevent exponential backtracking across '%' wildcards on all .NET targets.
+                for (int s = 1; s < segments.Count - 1; s++)
+                {
+                    builder.Append("(?>.*?").Append(segments[s]).Append(')');
+                }
+
+                builder.Append(".*").Append(segments[segments.Count - 1]);
+            }
+
+            builder.Append(@"\z");
 
             return builder.ToString();
+        }
+
+        private static Regex? CreateSearchPatternRegex(string? pattern) =>
+            pattern == null
+                ? null
+                : new Regex(PatternToRegEx(pattern), RegexOptions.CultureInvariant, SearchPatternMatchTimeout);
+
+        internal static bool IsSearchPatternMatch(Regex? regex, string input)
+        {
+            if (regex == null)
+                return true;
+
+            try
+            {
+                return regex.IsMatch(input);
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                // Omit the inner exception so pattern and input strings are not exposed via exception properties.
+                throw new AdbcException("Search pattern evaluation timed out.", AdbcStatusCode.Timeout);
+            }
         }
 
         private string ToTypeName(string type, out string suffix)
@@ -1468,10 +1951,13 @@ namespace AdbcDrivers.BigQuery
         {
             return this.TraceActivity(activity =>
             {
-                string query = string.Format("SELECT * FROM `{0}`.`{1}`.INFORMATION_SCHEMA.COLUMNS WHERE table_name = '{2}'",
-                Sanitize(catalog), Sanitize(dbSchema), Sanitize(tableName));
+                string query = string.Format("SELECT * FROM `{0}`.`{1}`.INFORMATION_SCHEMA.COLUMNS WHERE table_name = @tableName",
+                SanitizeIdentifier(catalog), SanitizeIdentifier(dbSchema));
 
-                BigQueryResults? result = ExecuteQuery(query, parameters: null);
+                BigQueryResults? result = ExecuteQuery(query, new List<BigQueryParameter>
+                {
+                    new BigQueryParameter("tableName", BigQueryDbType.String, tableName),
+                });
 
                 List<Field> fields = new List<Field>();
 
@@ -1549,10 +2035,11 @@ namespace AdbcDrivers.BigQuery
                     return fieldBuilder.DataType(StringType.Default);
                 case "BYTES":
                     return fieldBuilder.DataType(BinaryType.Default);
+                // Match BigQueryStatement.TranslateType: BigQuery returns both types in microseconds.
                 case "DATETIME":
-                    return fieldBuilder.DataType(TimestampType.Default);
+                    return fieldBuilder.DataType(new TimestampType(TimeUnit.Microsecond, (string?)null));
                 case "TIMESTAMP":
-                    return fieldBuilder.DataType(TimestampType.Default);
+                    return fieldBuilder.DataType(new TimestampType(TimeUnit.Microsecond, "UTC"));
                 case "TIME":
                     return fieldBuilder.DataType(Time64Type.Microsecond);
                 case "DATE":
@@ -1826,7 +2313,8 @@ namespace AdbcDrivers.BigQuery
                 BigQueryParameters.MaxFetchConcurrency,
                 BigQueryParameters.StatementType,
                 BigQueryParameters.StatementIndex,
-                BigQueryParameters.EvaluationKind
+                BigQueryParameters.EvaluationKind,
+                BigQueryParameters.UseLastStatement
             };
 
             foreach (string key in statementOptions)
@@ -1840,45 +2328,103 @@ namespace AdbcDrivers.BigQuery
             return options;
         }
 
-        public override void Dispose()
+        protected override void Dispose(bool disposing)
         {
-            if (_sessionId != null)
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+
+            if (disposing)
             {
                 try
                 {
-                    ExecuteSessionCommand($"CALL BQ.ABORT_SESSION('{_sessionId}')");
-                }
-                catch
-                {
-                    // Best-effort session cleanup during disposal
-                }
-                _sessionId = null;
-            }
+                    if (_sessionId != null)
+                    {
+                        try
+                        {
+                            ExecuteSessionCommand($"CALL BQ.ABORT_SESSION('{_sessionId}')");
+                        }
+                        catch
+                        {
+                            // Best-effort session cleanup during disposal
+                        }
+                        _sessionId = null;
+                    }
 
-            Client?.Dispose();
-            Client = null;
-            this.httpClient?.Dispose();
-            this._fileActivityListener?.Dispose();
+                    Client?.Dispose();
+                    Client = null;
+                }
+                finally
+                {
+                    try
+                    {
+                        this.httpClient?.Dispose();
+                    }
+                    finally
+                    {
+                        try
+                        {
+                            this._fileActivityListener?.Dispose();
+                        }
+                        finally
+                        {
+                            base.Dispose(disposing);
+                        }
+                    }
+                }
+            }
         }
 
-        private static Regex sanitizedInputRegex = new Regex("^[a-zA-Z0-9_-]+");
+        /// <summary>
+        /// Matches a complete BigQuery project or dataset identifier. The character class is the
+        /// union of what BigQuery permits in each: a project id allows lowercase letters, digits
+        /// and hyphens, a dataset id allows letters, digits and underscores. Both anchors are
+        /// required - \A and \z rather than ^ and $, because .NET's $ also matches immediately
+        /// before a trailing newline.
+        /// </summary>
+        private static readonly Regex s_identifierRegex = new Regex(@"\A[a-zA-Z0-9_-]+\z", RegexOptions.CultureInvariant);
 
-        private string Sanitize(string? input)
+        /// <summary>
+        /// Validates a value that is interpolated into a query as a quoted identifier.
+        /// </summary>
+        /// <remarks>
+        /// BigQuery query parameters cannot stand in for identifiers, so the catalog and dataset
+        /// that name an INFORMATION_SCHEMA view have to be embedded in the query text. They are
+        /// therefore checked against the full set of characters BigQuery allows in those names;
+        /// anything else - a backtick that would close the identifier especially - is rejected.
+        /// Every other caller-supplied value is passed as a query parameter instead.
+        /// </remarks>
+        internal static string SanitizeIdentifier(string? input)
         {
             if (string.IsNullOrEmpty(input))
                 return string.Empty;
 
-            bool isValidInput = sanitizedInputRegex.IsMatch(input);
+            if (!s_identifierRegex.IsMatch(input))
+            {
+                // The rejected value is deliberately omitted: it failed validation precisely
+                // because it may contain characters - newlines and other control characters
+                // among them - that would let it forge or split log/error output if embedded.
+                throw new AdbcException("catalog or dataset identifier is invalid", AdbcStatusCode.InvalidArgument);
+            }
 
-            if (isValidInput)
-            {
-                return input!;
-            }
-            else
-            {
-                throw new AdbcException($"{input} is invalid", AdbcStatusCode.InvalidArgument);
-            }
+            return input!;
         }
+
+        /// <summary>
+        /// Escapes an ADBC search pattern so that BigQuery's LIKE operator gives it the meaning
+        /// the ADBC specification defines.
+        /// </summary>
+        /// <remarks>
+        /// An ADBC search pattern gives special meaning to "%" (zero or more characters) and "_"
+        /// (exactly one character) and nothing else - the specification states that escaping is
+        /// not supported. BigQuery's LIKE additionally treats "\" as an escape character, so a
+        /// backslash is doubled here to keep it literal. The two wildcards are deliberately left
+        /// alone so they still reach LIKE as wildcards.
+        /// </remarks>
+        internal static string EscapeLikePattern(string pattern) => pattern.Replace("\\", "\\\\");
 
         /// <summary>
         /// Gets the access token from the token endpoint.
@@ -1896,58 +2442,89 @@ namespace AdbcDrivers.BigQuery
                 clientSecret,
                 Uri.EscapeDataString(refreshToken));
 
-            HttpClient httpClient = new HttpClient();
-
-            HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, tokenEndpoint);
+            using HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, tokenEndpoint);
             request.Headers.Add("Accept", "application/json");
             request.Content = new StringContent(body, Encoding.UTF8, "application/x-www-form-urlencoded");
-            HttpResponseMessage response = httpClient.SendAsync(request).GetAwaiter().GetResult();
+            using HttpResponseMessage response = this.httpClient.SendAsync(request).GetAwaiter().GetResult();
             string responseBody = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+
+            // Google explains refusals (expired or revoked refresh tokens, for example) only in the
+            // body, so surface it instead of collapsing to a bare status code.
+            if (!response.IsSuccessStatusCode)
+            {
+                throw new AdbcException(
+                    BuildTokenFailureMessage(response.StatusCode, responseBody),
+                    AdbcStatusCode.Unauthenticated);
+            }
 
             BigQueryTokenResponse? bigQueryTokenResponse = JsonSerializer.Deserialize<BigQueryTokenResponse>(responseBody);
 
             return bigQueryTokenResponse?.AccessToken;
         }
 
+        internal static string BuildTokenFailureMessage(HttpStatusCode statusCode, string? responseBody)
+        {
+            string detail = string.IsNullOrWhiteSpace(responseBody) ? "no response body" : responseBody!.Trim();
+            return $"The Google token endpoint returned {(int)statusCode} ({statusCode}): {detail}";
+        }
+
         /// <summary>
-        /// Gets the access token from the sts endpoint.
+        /// Exchanges the Entra token for a federated Google token at the Security Token Service.
         /// </summary>
-        /// <param name="audience"></param>
-        /// <param name="entraAccessToken"></param>
-        /// <returns></returns>
-        private string? TradeEntraIdTokenForBigQueryToken(string audience, string entraAccessToken)
+        private string? TradeEntraIdTokenForBigQueryToken(string audience, string entraAccessToken, Activity? activity)
         {
             try
             {
-                var requestBody = new
+                activity?.AddBigQueryTag(
+                    WorkloadIdentityFederation.TagPrefix + WorkloadIdentityFederation.StsExchangeStep + ".audience",
+                    audience);
+
+                string json = CreateEntraStsRequestBody(audience, entraAccessToken);
+
+                using HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, StsTokenEndpoint)
                 {
-                    scope = BigQueryConstants.EntraIdScope,
-                    subjectToken = entraAccessToken,
-                    audience = audience,
-                    grantType = BigQueryConstants.EntraGrantType,
-                    subjectTokenType = BigQueryConstants.EntraSubjectTokenType,
-                    requestedTokenType = BigQueryConstants.EntraRequestedTokenType
+                    Content = new StringContent(json, Encoding.UTF8, "application/json")
                 };
 
-                string json = JsonSerializer.Serialize(requestBody);
-                StringContent content = new StringContent(json, Encoding.UTF8, "application/json");
-
-                HttpResponseMessage response = this.httpClient.PostAsync(BigQueryConstants.EntraStsTokenEndpoint, content).GetAwaiter().GetResult();
-                response.EnsureSuccessStatusCode();
-
-                string responseBody = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                string responseBody = WorkloadIdentityFederation.SendAsync(
+                    this.httpClient,
+                    request,
+                    WorkloadIdentityFederation.StsExchangeStep,
+                    "The Google Security Token Service",
+                    activity,
+                    default).GetAwaiter().GetResult();
 
                 BigQueryStsTokenResponse? bigQueryTokenResponse = JsonSerializer.Deserialize<BigQueryStsTokenResponse>(responseBody);
 
                 return bigQueryTokenResponse?.AccessToken;
             }
+            catch (AdbcException)
+            {
+                // SendAsync already reports the endpoint, status, error code and correlation id.
+                throw;
+            }
             catch (Exception ex)
             {
                 throw new AdbcException(
-                    "Unable to obtain access token from BigQuery",
+                    $"Unable to obtain access token from BigQuery. {ex.Message}",
                     AdbcStatusCode.Unauthenticated,
                     ex);
             }
+        }
+
+        internal static string CreateEntraStsRequestBody(string audience, string entraAccessToken)
+        {
+            var requestBody = new
+            {
+                scope = BigQueryConstants.EntraIdScope,
+                subjectToken = entraAccessToken,
+                audience = audience,
+                grantType = BigQueryConstants.EntraGrantType,
+                subjectTokenType = BigQueryConstants.AzureSubjectTokenType,
+                requestedTokenType = BigQueryConstants.EntraRequestedTokenType
+            };
+
+            return JsonSerializer.Serialize(requestBody);
         }
 
         enum XdbcDataType

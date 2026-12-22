@@ -17,11 +17,12 @@ package bigquery
 import (
 	"testing"
 
+	"cloud.google.com/go/bigquery"
 	"github.com/stretchr/testify/require"
 )
 
-func TestStringToTable(t *testing.T) {
-	cnxn := &connectionImpl{catalog: "default-project", dbSchema: "default-dataset"}
+func TestStringToTableDomainScopedProject(t *testing.T) {
+	cnxn := &connectionImpl{catalog: "default-project", dbSchema: "default-dataset", client: &bigquery.Client{}}
 	for _, tc := range []struct {
 		input   string
 		project string
@@ -42,7 +43,7 @@ func TestStringToTable(t *testing.T) {
 		})
 	}
 
-	for _, input := range []string{"a.b.c.d", "example.com:myproject.mydataset.mytable.extra"} {
+	for _, input := range []string{"example.com:myproject.a.b.c.d", "example.com:myproject..mytable"} {
 		t.Run(input, func(t *testing.T) {
 			_, err := stringToTable(cnxn, input)
 			require.Error(t, err)

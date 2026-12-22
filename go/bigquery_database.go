@@ -24,6 +24,7 @@ package bigquery
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -32,6 +33,7 @@ import (
 
 	"github.com/adbc-drivers/driverbase-go/driverbase"
 	"github.com/apache/arrow-adbc/go/adbc"
+	"golang.org/x/sync/semaphore"
 	"google.golang.org/api/option"
 )
 
@@ -58,6 +60,7 @@ type databaseImpl struct {
 	impersonateDelegates       []string
 	impersonateScopes          []string
 	impersonateLifetime        time.Duration
+	impersonateSubject         string
 
 	// projectID is the catalog
 	projectID string
@@ -68,23 +71,29 @@ type databaseImpl struct {
 	endpoint        string
 	storageEndpoint string
 
+	queryDefaults queryDefaults
+
 	bulkIngestMethod      string
 	bulkIngestCompression string
+
+	customUserAgent string
+
+	skipHiddenDatasets    bool
+	skipQueryResultTables bool
 }
 
 func (d *databaseImpl) Open(ctx context.Context) (adbc.ConnectionWithContext, error) {
 	conn := &connectionImpl{
-		ConnectionImplBase:    driverbase.NewConnectionImplBase(&d.DatabaseImplBase),
-		authType:              d.authType,
-		credentialsType:       d.credentialsType,
-		credentials:           d.credentials,
-		clientID:              d.clientID,
-		clientSecret:          d.clientSecret,
-		refreshToken:          d.refreshToken,
-		accessToken:           d.accessToken,
-		accessTokenEndpoint:   d.accessTokenEndpoint,
-		accessTokenServerName: d.accessTokenServerName,
-
+		ConnectionImplBase:              driverbase.NewConnectionImplBase(&d.DatabaseImplBase),
+		authType:                        d.authType,
+		credentialsType:                 d.credentialsType,
+		credentials:                     d.credentials,
+		clientID:                        d.clientID,
+		clientSecret:                    d.clientSecret,
+		refreshToken:                    d.refreshToken,
+		accessToken:                     d.accessToken,
+		accessTokenEndpoint:             d.accessTokenEndpoint,
+		accessTokenServerName:           d.accessTokenServerName,
 		externalAccountAudience:         d.externalAccountAudience,
 		externalAccountImpersonationURL: d.externalAccountImpersonationURL,
 		externalAccountRequestURL:       d.externalAccountRequestURL,
@@ -93,6 +102,7 @@ func (d *databaseImpl) Open(ctx context.Context) (adbc.ConnectionWithContext, er
 		impersonateDelegates:            d.impersonateDelegates,
 		impersonateScopes:               d.impersonateScopes,
 		impersonateLifetime:             d.impersonateLifetime,
+		impersonateSubject:              d.impersonateSubject,
 		catalog:                         d.projectID,
 		dbSchema:                        d.datasetID,
 		location:                        d.location,
@@ -100,9 +110,15 @@ func (d *databaseImpl) Open(ctx context.Context) (adbc.ConnectionWithContext, er
 		storageEndpoint:                 d.storageEndpoint,
 		resultRecordBufferSize:          defaultQueryResultBufferSize,
 		prefetchConcurrency:             defaultQueryPrefetchConcurrency,
+		getObjectsConcurrency:           defaultGetObjectsConcurrency,
 		quotaProject:                    d.quotaProject,
+		queryDefaults:                   d.queryDefaults,
 		bulkIngestMethod:                d.bulkIngestMethod,
 		bulkIngestCompression:           d.bulkIngestCompression,
+		customUserAgent:                 d.customUserAgent,
+		skipHiddenDatasets:              d.skipHiddenDatasets,
+		skipQueryResultTables:           d.skipQueryResultTables,
+		tableMetadataLimit:              semaphore.NewWeighted(tableMetadataConcurrency),
 	}
 
 	err := conn.newClient(ctx)
@@ -114,7 +130,6 @@ func (d *databaseImpl) Open(ctx context.Context) (adbc.ConnectionWithContext, er
 		WithAutocommitSetter(conn).
 		WithCurrentNamespacer(conn).
 		WithTableTypeLister(conn).
-		WithDbObjectsEnumerator(conn).
 		Connection(), nil
 }
 
@@ -122,21 +137,21 @@ func (d *databaseImpl) Close(ctx context.Context) error { return nil }
 
 func (d *databaseImpl) GetOption(ctx context.Context, key string) (string, error) {
 	key = remapOption(key)
+	if handled, value, err := d.queryDefaults.getOption(key); handled {
+		return value, err
+	}
 	switch key {
 	case OptionAuthType:
 		return d.authType, nil
 	case OptionAuthCredentialsType:
 		return string(d.credentialsType), nil
-	case OptionAuthCredentials:
-		return d.credentials, nil
+	case OptionAuthCredentials, OptionAuthClientSecret, OptionAuthRefreshToken, OptionAuthAccessToken, OptionStringAuthAccessToken:
+		return "", adbc.Error{
+			Code: adbc.StatusNotFound,
+			Msg:  fmt.Sprintf("[bq] option '%s' is write-only", key),
+		}
 	case OptionAuthClientID:
 		return d.clientID, nil
-	case OptionAuthClientSecret:
-		return d.clientSecret, nil
-	case OptionAuthRefreshToken:
-		return d.refreshToken, nil
-	case OptionStringAuthAccessToken:
-		return d.accessToken, nil
 	case OptionStringAuthAccessTokenEndpoint:
 		return d.accessTokenEndpoint, nil
 	case OptionStringAuthAccessTokenServerName:
@@ -161,6 +176,8 @@ func (d *databaseImpl) GetOption(ctx context.Context, key string) (string, error
 		return d.endpoint, nil
 	case OptionStorageEndpoint:
 		return d.storageEndpoint, nil
+	case OptionImpersonateSubject:
+		return d.impersonateSubject, nil
 	case OptionImpersonateLifetime:
 		if d.impersonateLifetime == 0 {
 			// If no lifetime is set but impersonation is enabled, return the default
@@ -180,6 +197,12 @@ func (d *databaseImpl) GetOption(ctx context.Context, key string) (string, error
 			return OptionValueCompressionNone, nil
 		}
 		return d.bulkIngestCompression, nil
+	case OptionCustomUserAgent:
+		return d.customUserAgent, nil
+	case OptionSkipHiddenDatasets:
+		return strconv.FormatBool(d.skipHiddenDatasets), nil
+	case OptionSkipQueryResultTables:
+		return strconv.FormatBool(d.skipQueryResultTables), nil
 	default:
 		return d.DatabaseImplBase.GetOption(ctx, key)
 	}
@@ -212,11 +235,15 @@ func (d *databaseImpl) hasImpersonationOptions() bool {
 	// GetOption report an impersonation lifetime when none is configured.
 	// FIXME: separate base scopes from impersonate scopes, then fix this divergence from the upstream
 	return d.impersonateTargetPrincipal != "" ||
-		len(d.impersonateDelegates) > 0
+		len(d.impersonateDelegates) > 0 ||
+		d.impersonateSubject != ""
 }
 
 func (d *databaseImpl) SetOption(ctx context.Context, key string, value string) error {
 	key = remapOption(key)
+	if handled, err := d.queryDefaults.setOption(key, value); handled {
+		return err
+	}
 	switch key {
 	case "uri":
 		params, err := ParseBigQueryURIToParams(value)
@@ -237,6 +264,7 @@ func (d *databaseImpl) SetOption(ctx context.Context, key string, value string) 
 			OptionValueAuthTypeJSONCredentialFile,
 			OptionValueAuthTypeJSONCredentialString,
 			OptionValueAuthTypeUserAuthentication,
+			OptionValueAuthTypeAccessToken,
 			OptionValueAuthTypeAppDefaultCredentials,
 			OptionValueAuthTypeAnonymous,
 			OptionValueAuthTypeExternalAccount,
@@ -274,6 +302,8 @@ func (d *databaseImpl) SetOption(ctx context.Context, key string, value string) 
 		d.clientSecret = value
 	case OptionAuthRefreshToken:
 		d.refreshToken = value
+	case OptionAuthAccessToken:
+		d.accessToken = value
 	case OptionStringAuthAccessToken:
 		d.accessToken = value
 	case OptionStringAuthAccessTokenEndpoint:
@@ -292,6 +322,8 @@ func (d *databaseImpl) SetOption(ctx context.Context, key string, value string) 
 		d.quotaProject = value
 	case OptionImpersonateTargetPrincipal:
 		d.impersonateTargetPrincipal = value
+	case OptionImpersonateSubject:
+		d.impersonateSubject = value
 	case OptionImpersonateDelegates:
 		// Guard against strings.Split("", ",") yielding [""]. These values are
 		// copied into the connection by Open, so an unguarded split here would
@@ -354,6 +386,12 @@ func (d *databaseImpl) SetOption(ctx context.Context, key string, value string) 
 			}
 		}
 		d.bulkIngestCompression = value
+	case OptionCustomUserAgent:
+		d.customUserAgent = value
+	case OptionSkipHiddenDatasets:
+		return parseBoolOption(key, value, &d.skipHiddenDatasets)
+	case OptionSkipQueryResultTables:
+		return parseBoolOption(key, value, &d.skipQueryResultTables)
 	default:
 		return d.DatabaseImplBase.SetOption(ctx, key, value)
 	}
@@ -369,7 +407,7 @@ func ParseBigQueryURIToParams(uri string) (map[string]string, error) {
 		}
 	}
 
-	parsedURI, err := url.Parse(uri)
+	parsedURI, err := driverbase.SafeParseURL(uri)
 	if err != nil {
 		return nil, adbc.Error{
 			Code: adbc.StatusInvalidArgument,
@@ -415,7 +453,20 @@ func ParseBigQueryURIToParams(uri string) (map[string]string, error) {
 	// Store endpoint as hostname:port (Google client library handles https:// internally)
 	params[OptionEndpoint] = endpoint
 
-	queryParams := parsedURI.Query()
+	queryParams, err := url.ParseQuery(parsedURI.RawQuery)
+	if err != nil {
+		msg := "[bq] invalid BigQuery URI query format"
+		if _, ok := errors.AsType[url.EscapeError](err); ok {
+			msg = "[bq] invalid BigQuery URI query format: invalid URL escape"
+		} else if err.Error() == "invalid semicolon separator in query" ||
+			err.Error() == "number of URL query parameters exceeded limit" {
+			msg = fmt.Sprintf("[bq] invalid BigQuery URI query format: %s", err.Error())
+		}
+		return nil, adbc.Error{
+			Code: adbc.StatusInvalidArgument,
+			Msg:  msg,
+		}
+	}
 
 	oauthTypeStr := queryParams.Get("OAuthType")
 	if oauthTypeStr != "" {
@@ -430,8 +481,12 @@ func ParseBigQueryURIToParams(uri string) (map[string]string, error) {
 		switch oauthType {
 		case 0:
 			params[OptionAuthType] = OptionValueAuthTypeAppDefaultCredentials
-		case 1:
-			params[OptionAuthType] = OptionValueAuthTypeJSONCredentialFile
+		case 1, 2:
+			if oauthType == 1 {
+				params[OptionAuthType] = OptionValueAuthTypeJSONCredentialFile
+			} else {
+				params[OptionAuthType] = OptionValueAuthTypeJSONCredentialString
+			}
 
 			authCredentials := queryParams.Get("AuthCredentials")
 			if authCredentials == "" {
@@ -441,34 +496,7 @@ func ParseBigQueryURIToParams(uri string) (map[string]string, error) {
 				}
 			}
 
-			decodedCreds, err := url.QueryUnescape(authCredentials)
-			if err != nil {
-				return nil, adbc.Error{
-					Code: adbc.StatusInvalidArgument,
-					Msg:  fmt.Sprintf("[bq] invalid AuthCredentials format: %v", err),
-				}
-			}
-			params[OptionAuthCredentials] = decodedCreds
-			queryParams.Del("AuthCredentials")
-		case 2:
-			params[OptionAuthType] = OptionValueAuthTypeJSONCredentialString
-
-			authCredentials := queryParams.Get("AuthCredentials")
-			if authCredentials == "" {
-				return nil, adbc.Error{
-					Code: adbc.StatusInvalidArgument,
-					Msg:  "[bq] AuthCredentials required for service account authentication",
-				}
-			}
-
-			decodedCreds, err := url.QueryUnescape(authCredentials)
-			if err != nil {
-				return nil, adbc.Error{
-					Code: adbc.StatusInvalidArgument,
-					Msg:  fmt.Sprintf("[bq] invalid AuthCredentials format: %v", err),
-				}
-			}
-			params[OptionAuthCredentials] = decodedCreds
+			params[OptionAuthCredentials] = authCredentials
 			queryParams.Del("AuthCredentials")
 		case 3:
 			params[OptionAuthType] = OptionValueAuthTypeUserAuthentication

@@ -52,11 +52,11 @@ To connect, replace `my-gcp-project` and `my-gcp-dataset` below with the appropr
 from adbc_driver_manager import dbapi
 
 conn = dbapi.connect(
-  driver="bigquery",
-  db_kwargs={
-      "adbc.bigquery.sql.project_id": "my-gcp-project",
-      "adbc.bigquery.sql.dataset_id": "my-gcp-dataset"
-  }
+    driver="bigquery",
+    db_kwargs={
+        "adbc.bigquery.sql.project_id": "my-gcp-project",
+        "adbc.bigquery.sql.dataset_id": "my-gcp-dataset",
+    },
 )
 ```
 
@@ -116,9 +116,34 @@ Examples:
 
 {{ types|safe }}
 
+### Inline Results/Optional Job Creation
+
+BigQuery can optimize queries that have small result sets by combining two features:
+
+- Instead of creating a job, directly execute the query.
+- Instead of creating a read session, return the result set in the initial response.
+
+This reduces end-to-end query latency. The driver supports this experimentally by setting the following options:
+
+- `bigquery.query.job_creation_mode` to `optional`
+- `bigquery.query.results_format` to `arrow`
+
+If the query result set is too large or the query is not supported, the backend will create a job and the driver will transparently fall back to the normal path. Note these caveats:
+
+- With these options, BigQuery does not tell us the BigQuery result schema:
+  - Field metadata (e.g. `BIGQUERY:type`) will not be present.
+  - Some data types are not mapped properly. (See "Inline Result" in the types tables above.)
+- Similarly, the driver does not get query statistics and schema metadata will be limited.
+
 ### Query Statistics
 
 A selection of query statistics and other metadata is supplied in the metadata of the Arrow schema of the result set.
+
+### Partitioned Results
+
+`ExecutePartitions` runs the query, then opens a multi-stream [Storage Read API](https://docs.cloud.google.com/bigquery/docs/reference/storage) session on the destination table. It returns one partition for each stream. A partition does not contain credentials, so any connection can read it with its own credentials.
+
+BigQuery can return fewer streams than the driver asks for. Also, dry runs and bound parameters are not supported. Also see `bigquery.query.partitions.max_streams` and `bigquery.query.partitions.target_rows_per_stream` in [](#query-options) below.
 
 ### Storage Write API Support
 
@@ -132,20 +157,30 @@ The BigQuery driver supports using the [Storage Write API](https://docs.cloud.go
 
 ### Connection Options
 
+`bigquery.connection.get_objects.concurrency`
+: **Type:** integer (-1 or >= 1). **Default:** -1
+
+  The most projects, and the most datasets within each project, that `GetObjects` reads at once. -1 means no limit. Other values less than 1 are rejected with `INVALID_ARGUMENT`.
+
 `bigquery.get_objects.disable_wildcards`
 : **Type:** boolean. **Default:** false
 
   When enabled, `GetObjects` matches the catalog, schema, table and column filters by exact, case-sensitive name instead of as search patterns. `_` and `%` match only themselves. When the caller passes a schema filter, the driver fetches that one dataset with `datasets.get` instead of listing every dataset in the project.
 
 `bigquery.auth_type`
-: **Values:** `auth_bigquery`, `json_credential_file`, `json_credential_string`, `anonymous`, `user_authentication`, `app_default_credentials`, `json_credentials`, `oauth_client_ids`. **Default:** `auth_bigquery`. **URI Parameter:** `OAuthType`
+: **Values:** `auth_bigquery`, `json_credential_file`, `json_credential_string`, `anonymous`, `user_authentication`, `access_token`, `app_default_credentials`, `json_credentials`, `oauth_client_ids`. **Default:** `auth_bigquery`. **URI Parameter:** `OAuthType`
 
   How to authenticate.
+
+`bigquery.auth.access_token`
+: **Type:** string. **Default:** (empty)
+
+  If using `access_token` authentication, this is the OAuth 2.0 access token. The driver does not refresh it, so it must stay valid for the life of the connection. Not compatible with impersonation or Storage Write.
 
 `bigquery.auth.credentials`
 : **Type:** string. **Default:** (empty) **URI Parameter:** `AuthCredentials`
 
-  If using `json_credential_string` authentication, then this is the JSON blob containing the credentials. If using `json_credential_file`, then it is the path to the credentials file.
+  If using `json_credential_string` authentication, then this is the JSON blob containing the credentials. If using `json_credential_file`, then it is the path to the credentials file. This option is write-only and cannot be read back via `GetOption`.
 
 `bigquery.auth.credentials_type`
 : **Values:** `service_account`, `authorized_user`, `impersonated_service_account`, `external_account`. **Default:** (empty)
@@ -160,7 +195,7 @@ The BigQuery driver supports using the [Storage Write API](https://docs.cloud.go
 `bigquery.auth.client_secret`
 : **Type:** string. **Default:** (empty) **URI Parameter:** `AuthClientSecret`
 
-  If using OAuth user authentication, this is the OAuth client secret.
+  If using OAuth user authentication, this is the OAuth client secret. This option is write-only and cannot be read back via `GetOption`.
 
 `bigquery.auth.quota_project`
 : **Type:** string. **Default:** (empty) **URI Parameter:** `QuotaProject`
@@ -170,7 +205,7 @@ The BigQuery driver supports using the [Storage Write API](https://docs.cloud.go
 `bigquery.auth.refresh_token`
 : **Type:** string. **Default:** (empty) **URI Parameter:** `AuthRefreshToken`
 
-  If using OAuth user authentication, this is the OAuth refresh token.
+  If using OAuth user authentication, this is the OAuth refresh token. This option is write-only and cannot be read back via `GetOption`.
 
 `bigquery.dataset_id`
 : **Type:** string. **Default:** (empty) **URI Parameter:** `DatasetId`
@@ -202,6 +237,11 @@ The BigQuery driver supports using the [Storage Write API](https://docs.cloud.go
 
   The scopes that the impersonated credential should have.
 
+`bigquery.impersonate.subject`
+: **Type:** string. **Default:** (empty)
+
+  The user to impersonate through domain-wide delegation of `bigquery.impersonate.target_principal`. This option needs `bigquery.impersonate.target_principal`. The base credential is Application Default Credentials.
+
 `bigquery.impersonate.target_principal`
 : **Type:** string. **Default:** (empty) **URI Parameter:** `ImpersonateTargetPrincipal`
 
@@ -222,6 +262,11 @@ The BigQuery driver supports using the [Storage Write API](https://docs.cloud.go
 
   Override the location of the gRPC API endpoint for BigQuery Storage; this can be used to connect to an emulator instead. It should be a `host:port`.
 
+`bigquery.user_agent`
+: **Type:** string. **Default:** (empty)
+
+  Additional user agent text, such as `my-app/1.0`, appended to the user agent (`Google-BigQuery-ADBC-Go/<version>`).
+
 ### Ingest Options
 
 `bigquery.bulk_ingest.compression`
@@ -241,12 +286,33 @@ The BigQuery driver supports using the [Storage Write API](https://docs.cloud.go
 
   Can also be set on initial connection.
 
+### Metadata Options
+
+`bigquery.skip_hidden_datasets`
+: **Type:** boolean. **Default:** `false`
+
+  Leave hidden datasets, whose name starts with an underscore, out of `GetObjects`.
+
+  Can also be set on initial connection.
+
+`bigquery.skip_query_result_tables`
+: **Type:** boolean. **Default:** `false`
+
+  Leave the tables of cached query results out of `GetObjects`: tables whose name starts with `anon`, inside hidden datasets whose name consists of an underscore and 40 hex digits. Tables in other hidden datasets are kept.
+
+  Can also be set on initial connection.
+
 ### Query Options
 
 `bigquery.query.allow_large_results`
 : **Type:** boolean. **Default:** false
 
   Allow arbitrarily large query results, at the cost of query performance (even if the result set is not large). For more information, see the [BigQuery documentation](https://cloud.google.com/bigquery/querying-data#largequeryresults).
+
+`bigquery.query.arrow_serialization_options.buffer_compression`
+: **Values:** `lz4`, `zstd`. **Default:** (empty string)
+
+  When `bigquery.query.results_format` is `arrow`, the codec (if any) to use for Arrow IPC compression.
 
 `bigquery.query.create_disposition`
 : **Values:** `CREATE_IF_NEEDED`, `CREATE_NEVER`. **Default:** `CREATE_IF_NEEDED`
@@ -259,18 +325,18 @@ The BigQuery driver supports using the [Storage Write API](https://docs.cloud.go
   Create a new session.
 
 `bigquery.query.default_dataset_id`
-: **Type:** string. **Default:** the current catalog of the connection
-
-  The dataset in which to locate unqualified table names.
-
-  This is more easily accessible through ADBC's current catalog option.
-
-`bigquery.query.default_project_id`
-: **Type:** string. **Default:** the current catalog of the connection
+: **Type:** string. **Default:** the current schema of the connection
 
   The dataset in which to locate unqualified table names.
 
   This is more easily accessible through ADBC's current schema option.
+
+`bigquery.query.default_project_id`
+: **Type:** string. **Default:** the current catalog of the connection
+
+  The project in which to locate unqualified table names.
+
+  This is more easily accessible through ADBC's current catalog option.
 
 `bigquery.query.destination_table`
 : **Type:** string. **Default:** create a temporary table
@@ -294,6 +360,13 @@ The BigQuery driver supports using the [Storage Write API](https://docs.cloud.go
 
   This is more easily accessible through ADBC's ExecuteSchema.
 
+`bigquery.query.job_creation_mode`
+: **Values:** `required`, `optional`. **Default:** `required`
+
+  Whether to enable a fast-path that allows BigQuery to skip creating a job in some cases. For small result sets, this can lead to lower end-to-end query time. The default is to always create a job.
+
+  See: "Inline Result" in the type mapping table.
+
 `bigquery.query.job_timeout`
 : **Type:** integer. **Default:** 0
 
@@ -314,10 +387,20 @@ The BigQuery driver supports using the [Storage Write API](https://docs.cloud.go
 
   Whether the query uses positional (`?`) or named (`@p`) parameters. A query cannot mix both kinds.
 
-`bigquery.query.prefetch_concurrency`
-: **Type:** integer. **Default:** 10
+`bigquery.query.partitions.max_streams`
+: **Type:** integer. **Default:** 4
 
-  This option currently has no effect (unless you set it to 0, which will cause the reader to hang).
+  The number of Storage Read API streams that `ExecutePartitions` asks for.
+
+`bigquery.query.partitions.target_rows_per_stream`
+: **Type:** integer. **Default:** 0 (always ask for `bigquery.query.partitions.max_streams` streams)
+
+  If positive, `ExecutePartitions` asks for about one stream for each this many rows of the result, up to `bigquery.query.partitions.max_streams` streams.
+
+`bigquery.query.prefetch_concurrency`
+: **Type:** integer (>= 1). **Default:** 10
+
+  This option currently has no effect. Values less than 1 are rejected with `INVALID_ARGUMENT`.
 
 `bigquery.query.priority`
 : **Values:** `BATCH`, `INTERACTIVE`. **Default:** `INTERACTIVE`
@@ -325,9 +408,18 @@ The BigQuery driver supports using the [Storage Write API](https://docs.cloud.go
   The priority with which to schedule the query. For more information, see the [BigQuery documentation](https://cloud.google.com/bigquery/querying-data#batchqueries).
 
 `bigquery.query.result_buffer_size`
-: **Type:** integer. **Default:** 200
+: **Type:** integer (1 to 1048576). **Default:** 200
 
-  The maximum number of Arrow record batches to buffer in memory.
+  The maximum number of Arrow record batches to buffer in memory. Must be between 1 and 1048576 (inclusive); values outside this range are rejected with `INVALID_ARGUMENT`.
+
+`bigquery.query.results_format`
+: **Values:** `arrow`, `struct_encoding`, `QUERY_RESULTS_FORMAT_UNSPECIFIED` (case-insensitive). **Default:** `arrow`
+
+  When `bigquery.query.job_creation_mode` is `optional`, the format of query result data.
+
+  :::{note}
+  `arrow` is in Beta on the BigQuery side and requires Google to enable this feature on your Google Cloud project.
+  :::
 
 `bigquery.query.use_legacy_sql`
 : **Type:** boolean. **Default:** false

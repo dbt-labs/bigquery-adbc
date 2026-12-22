@@ -33,7 +33,10 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/googleapis/gax-go/v2/apierror"
+	"google.golang.org/api/option"
+	statuspb "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type storageWriteBulkIngestImpl struct {
@@ -44,12 +47,28 @@ type storageWriteBulkIngestImpl struct {
 	queryConfig bigquery.QueryConfig
 	client      *bigquery.Client
 
-	casts          []*compute.CastOptions
-	writeClient    *storage.BigQueryWriteClient
-	tableReference string
-	streamName     string
-	appendStream   storagepb.BigQueryWrite_AppendRowsClient
-	offset         int64
+	casts              []*compute.CastOptions
+	writeClient        *storage.BigQueryWriteClient
+	table              *bigquery.Table
+	tableReference     string
+	streamName         string
+	appendStream       storagepb.BigQueryWrite_AppendRowsClient
+	offset             int64
+	storageAuthOptions []option.ClientOption
+}
+
+func appendRowsError(rpcStatus *statuspb.Status) error {
+	adbcStatus := adbc.StatusIO
+	for _, detail := range rpcStatus.GetDetails() {
+		var storageError storagepb.StorageError
+		if err := detail.UnmarshalTo(&storageError); err == nil &&
+			storageError.GetCode() == storagepb.StorageError_SCHEMA_MISMATCH_EXTRA_FIELDS {
+			adbcStatus = adbc.StatusAlreadyExists
+			break
+		}
+	}
+
+	return errToAdbcErr(adbcStatus, status.FromProto(rpcStatus).Err(), "append rows")
 }
 
 var _ driverbase.BulkIngestImpl = (*storageWriteBulkIngestImpl)(nil)
@@ -88,15 +107,18 @@ func (impl *storageWriteBulkIngestImpl) createWriteStream(ctx context.Context) e
 }
 
 func (impl *storageWriteBulkIngestImpl) Init(ctx context.Context) error {
-	catalog := impl.options.CatalogName
-	if catalog == "" {
-		catalog = impl.queryConfig.DefaultProjectID
+	if len(impl.storageAuthOptions) == 0 {
+		return adbc.Error{
+			Code: adbc.StatusInvalidState,
+			Msg:  "[bq] storage write client options not initialized",
+		}
 	}
-	schema := impl.options.SchemaName
-	if schema == "" {
-		schema = impl.queryConfig.DefaultDatasetID
+	table, err := resolveIngestTable(impl.client, &impl.options, impl.queryConfig)
+	if err != nil {
+		return err
 	}
-	impl.tableReference = fmt.Sprintf("projects/%s/datasets/%s/tables/%s", catalog, schema, impl.options.TableName)
+	impl.table = table
+	impl.tableReference = fmt.Sprintf("projects/%s/datasets/%s/tables/%s", table.ProjectID, table.DatasetID, table.TableID)
 
 	// update schema/prepare to transform batches
 	// TODO: this needs to be generalized to cover lists; we have to remove null list values and splice in empty lists instead.
@@ -148,8 +170,7 @@ func (impl *storageWriteBulkIngestImpl) Init(ctx context.Context) error {
 		md := impl.schema.Metadata()
 		impl.schema = arrow.NewSchema(fields, &md)
 	}
-
-	writeClient, err := storage.NewBigQueryWriteClient(ctx)
+	writeClient, err := storage.NewBigQueryWriteClient(ctx, impl.storageAuthOptions...)
 	if err != nil {
 		return errToAdbcErr(adbc.StatusIO, err, "create storage write client")
 	}
@@ -233,7 +254,7 @@ func (impl *storageWriteBulkIngestImpl) Finalize(ctx context.Context, success bo
 }
 
 func (impl *storageWriteBulkIngestImpl) CreateTable(ctx context.Context, schema *arrow.Schema, ifTableExists driverbase.BulkIngestTableExistsBehavior, ifTableMissing driverbase.BulkIngestTableMissingBehavior) error {
-	return createTableWithAPI(ctx, impl.client, impl.queryConfig, &impl.options, schema, ifTableExists, ifTableMissing)
+	return createTableWithAPI(ctx, impl.table, schema, ifTableExists, ifTableMissing)
 }
 
 func (impl *storageWriteBulkIngestImpl) CreateSink(ctx context.Context, options *driverbase.BulkIngestOptions) (driverbase.BulkIngestSink, error) {
@@ -322,9 +343,7 @@ func (impl *storageWriteBulkIngestImpl) Copy(ctx context.Context, chunk driverba
 			}
 
 			if resp.GetError() != nil {
-				return errToAdbcErr(adbc.StatusIO,
-					fmt.Errorf("append failed: %v", resp.GetError()),
-					"append rows")
+				return appendRowsError(resp.GetError())
 			}
 			impl.appendStream = appendStream
 			return nil

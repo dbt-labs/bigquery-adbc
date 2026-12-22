@@ -14,7 +14,9 @@
 
 import uuid
 
+import adbc_driver_manager.dbapi
 import adbc_drivers_validation.tests.statement as statement_tests
+import pytest
 
 from . import bigquery, utils
 
@@ -45,7 +47,7 @@ def test_dry_run(driver, conn) -> None:
 
         cursor.execute("SELECT 1 AS a, 'foobar' as b", parameters=[(1,), (2,)])
         schema = cursor.fetchallarrow().schema
-        assert schema.metadata[b"BIGQUERY:Statistics:Query:StatementType"] == b"SELECT"
+        assert schema.metadata[b"BIGQUERY:statistics:query:statement_type"] == b"SELECT"
 
 
 def test_script_no_results(driver, conn) -> None:
@@ -72,7 +74,8 @@ def test_script_no_results(driver, conn) -> None:
             assert not cursor.description
             schema = cursor.fetch_arrow_table().schema
             assert (
-                schema.metadata[b"BIGQUERY:Statistics:Query:StatementType"] == b"SCRIPT"
+                schema.metadata[b"BIGQUERY:statistics:query:statement_type"]
+                == b"SCRIPT"
             )
 
             cursor.execute(f"SELECT val FROM {target_table} WHERE idx = 1")
@@ -88,9 +91,55 @@ def test_script_results(driver, conn) -> None:
         cursor.execute("SELECT 1; SELECT 'foobar'")
         table = cursor.fetch_arrow_table()
         schema = table.schema
-        assert schema.metadata[b"BIGQUERY:Statistics:Query:StatementType"] == b"SCRIPT"
+        assert schema.metadata[b"BIGQUERY:statistics:query:statement_type"] == b"SCRIPT"
 
         assert len(table) == 1, repr(table)
+
+
+QUERY_ID_KEY = b"BIGQUERY:query_id"
+
+
+def test_query_id_metadata(driver, conn) -> None:
+    # The job ID that produced the result set is published on the result
+    # schema so callers can correlate a result set with a BigQuery job.
+    with conn.cursor() as cursor:
+        cursor.execute("SELECT 1 AS a")
+        first = cursor.fetch_arrow_table().schema.metadata[QUERY_ID_KEY]
+        assert first
+
+        cursor.execute("SELECT 1 AS a")
+        second = cursor.fetch_arrow_table().schema.metadata[QUERY_ID_KEY]
+        assert second
+
+        # Each execution is a distinct job, so it gets a distinct ID.
+        assert first != second
+
+
+def test_query_id_metadata_bound(driver, conn) -> None:
+    with conn.cursor() as cursor:
+        cursor.execute("SELECT ? AS a", parameters=(1,))
+        assert cursor.fetch_arrow_table().schema.metadata[QUERY_ID_KEY]
+
+
+def test_query_id_metadata_dry_run(driver, conn) -> None:
+    with conn.cursor() as cursor:
+        cursor.adbc_statement.set_options(**{"bigquery.query.dry_run": "true"})
+        cursor.execute("SELECT 1 AS a")
+        assert QUERY_ID_KEY not in cursor.fetch_arrow_table().schema.metadata
+
+
+def test_link_failed_job(driver, conn) -> None:
+    with conn.cursor() as cursor:
+        cursor.adbc_statement.set_options()
+        with pytest.raises(adbc_driver_manager.dbapi.Error) as excinfo:
+            cursor.execute("SELECT 1/0")
+        message = str(excinfo.value)
+
+    assert "https://console.cloud.google.com/bigquery?project=" in message
+    assert "&j=bq:" in message
+    assert "&page=queryresults" in message
+    # The underlying BigQuery error is preserved, not replaced by the link.
+    assert "division by zero" in message
 
 
 def test_script_ending_without_results(driver, conn) -> None:

@@ -19,8 +19,10 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net.Http;
 using Apache.Arrow.Adbc;
 using AdbcDrivers.BigQuery.MockServer;
+using Google.Cloud.BigQuery.V2;
 using Xunit;
 
 namespace AdbcDrivers.BigQuery.Tests.MockServer
@@ -149,6 +151,27 @@ namespace AdbcDrivers.BigQuery.Tests.MockServer
         }
 
         [Fact]
+        public void ExecuteQueryWithJobCreationMode_PreservesSessionId()
+        {
+            using (var resource = new BigQueryResource())
+            {
+                resource.Connection.AutoCommit = false;
+                using AdbcStatement statement = resource.Connection.CreateStatement();
+                statement.SetOption(BigQueryParameters.UseJobCreationMode, "true");
+                statement.SqlQuery = "SELECT 42 AS value";
+
+                QueryResult result = statement.ExecuteQuery();
+                result.Stream?.Dispose();
+
+                Assert.NotNull(resource.Server.LastQueryRequest);
+                var sessionProperty = Assert.Single(
+                    resource.Server.LastQueryRequest!.ConnectionProperties,
+                    property => property.Key == "session_id");
+                Assert.False(string.IsNullOrEmpty(sessionProperty.Value));
+            }
+        }
+
+        [Fact]
         public void Dispose_WithActiveSession_AbortsSession()
         {
             using (var resource = new BigQueryResource())
@@ -169,6 +192,62 @@ namespace AdbcDrivers.BigQuery.Tests.MockServer
 
                 Assert.DoesNotContain(resource.Server.ExecutedQueries, q => q.StartsWith("CALL BQ.ABORT_SESSION"));
             }
+        }
+
+        [Fact]
+        public void AccessTokenRefresh_DuringActiveTransaction_PreservesSessionAndDisposesOldClient()
+        {
+            using var mockServer = new BigQueryMockServer();
+            var parameters = new Dictionary<string, string>
+            {
+                [BigQueryParameters.ProjectId] = "mock-project",
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.AccessToken] = "token-1",
+                [BigQueryParameters.TestRestEndpoint] = mockServer.RestEndpoint,
+                [BigQueryParameters.TestStorageEndpoint] = mockServer.GrpcEndpoint,
+            };
+
+            using var driver = new BigQueryDriver();
+            using AdbcDatabase database = driver.Open(parameters);
+            using var connection = (BigQueryConnection)database.Connect(new Dictionary<string, string>());
+
+            connection.AutoCommit = false;
+            string? sessionIdBefore = connection.SessionId;
+            Assert.False(string.IsNullOrEmpty(sessionIdBefore));
+
+            BigQueryClient originalClient = connection.Client!;
+
+            connection.SetOption(BigQueryParameters.AccessToken, "token-2");
+
+            // Active transaction session must survive routine access token refresh.
+            Assert.False(connection.AutoCommit);
+            Assert.Equal(sessionIdBefore, connection.SessionId);
+            Assert.NotSame(originalClient, connection.Client);
+
+            // Replaced client must be disposed.
+            Assert.Throws<ObjectDisposedException>(() =>
+                originalClient.Service.HttpClient.SendAsync(new HttpRequestMessage(HttpMethod.Get, "http://127.0.0.1/")).GetAwaiter().GetResult());
+
+            // Subsequent statements and Commit must continue using the same session with the new token.
+            using (AdbcStatement statement = connection.CreateStatement())
+            {
+                statement.SetOption(BigQueryParameters.UseJobCreationMode, "true");
+                statement.SqlQuery = "SELECT 1";
+                QueryResult result = statement.ExecuteQuery();
+                result.Stream?.Dispose();
+            }
+
+            Assert.NotNull(mockServer.LastQueryRequest);
+            var sessionProperty = Assert.Single(
+                mockServer.LastQueryRequest!.ConnectionProperties,
+                property => property.Key == "session_id");
+            Assert.Equal(sessionIdBefore, sessionProperty.Value);
+
+            int beforeCommitCount = mockServer.RequestsOfKind(MockRequestKind.JobInsert).Count;
+            connection.Commit();
+            var commitRequests = mockServer.RequestsOfKind(MockRequestKind.JobInsert).Skip(beforeCommitCount).ToList();
+            Assert.NotEmpty(commitRequests);
+            Assert.All(commitRequests, r => Assert.Equal("token-2", r.AccessToken));
         }
 
         class BigQueryResource : IDisposable

@@ -23,6 +23,7 @@
 
 using System;
 using System.Threading.Tasks;
+using Google.Api.Gax.Grpc;
 using Google.Apis.Auth.OAuth2;
 using Google.Cloud.BigQuery.Storage.V1;
 using Grpc.Core;
@@ -36,10 +37,27 @@ namespace AdbcDrivers.BigQuery
     {
         BigQueryReadClient bigQueryReadClient;
         readonly string? endpoint;
+        readonly ProxyConfiguration? proxyConfiguration;
+        readonly string? universeDomain;
+        readonly string? userAgent;
+        readonly string? quotaProject;
+        readonly GrpcAdapter? grpcAdapterOverride;
 
-        public TokenProtectedReadClientManger(GoogleCredential credential, string? testEndpoint = null)
+        public TokenProtectedReadClientManger(
+            GoogleCredential credential,
+            string? testEndpoint = null,
+            ProxyConfiguration? proxyConfiguration = null,
+            string? universeDomain = null,
+            string? userAgent = null,
+            string? quotaProject = null,
+            GrpcAdapter? grpcAdapterOverride = null)
         {
             this.endpoint = testEndpoint;
+            this.proxyConfiguration = proxyConfiguration;
+            this.universeDomain = universeDomain;
+            this.userAgent = userAgent;
+            this.quotaProject = string.IsNullOrEmpty(quotaProject) ? null : quotaProject;
+            this.grpcAdapterOverride = grpcAdapterOverride;
             UpdateCredential(credential);
 
             if (bigQueryReadClient == null)
@@ -59,6 +77,22 @@ namespace AdbcDrivers.BigQuery
 
             BigQueryReadClientBuilder readClientBuilder = new BigQueryReadClientBuilder();
 
+            if (!string.IsNullOrWhiteSpace(userAgent))
+            {
+                // Use CallSettings instead of readClientBuilder.UserAgent because GAX's
+                // GrpcNetClientAdapter ignores ClientBuilderBase.UserAgent (PrimaryUserAgent).
+                readClientBuilder.Settings = new BigQueryReadSettings
+                {
+                    CallSettings = CallSettings.FromHeader("user-agent", userAgent)
+                };
+            }
+
+            GrpcAdapter? grpcAdapter = grpcAdapterOverride ?? ProxyManager.CreateGrpcAdapter(proxyConfiguration);
+            if (grpcAdapter != null)
+            {
+                readClientBuilder.GrpcAdapter = grpcAdapter;
+            }
+
             if (!string.IsNullOrEmpty(endpoint))
             {
                 readClientBuilder.Endpoint = endpoint;
@@ -66,7 +100,15 @@ namespace AdbcDrivers.BigQuery
             }
             else
             {
-                readClientBuilder.Credential = credential;
+                readClientBuilder.Credential = quotaProject != null
+                    ? credential.CreateWithQuotaProject(quotaProject)
+                    : credential;
+
+                if (universeDomain != null)
+                {
+                    // Connects to bigquerystorage.{universe} instead of the googleapis.com default.
+                    readClientBuilder.UniverseDomain = universeDomain;
+                }
             }
 
             this.bigQueryReadClient = readClientBuilder.Build();

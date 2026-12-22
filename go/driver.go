@@ -26,11 +26,13 @@ import (
 	"context"
 	"fmt"
 	"runtime/debug"
+	"slices"
 	"strings"
 
 	"cloud.google.com/go/bigquery"
 	"github.com/adbc-drivers/driverbase-go/driverbase"
 	"github.com/apache/arrow-adbc/go/adbc"
+	"github.com/apache/arrow-go/v18/arrow/flight/flightsql"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 )
 
@@ -56,6 +58,10 @@ const (
 	OptionValueAuthTypeJSONCredentialString = "json_credential_string"
 	OptionValueAuthTypeAnonymous            = "anonymous"
 	OptionValueAuthTypeUserAuthentication   = "user_authentication"
+	// OptionValueAuthTypeAccessToken authenticates with the OAuth 2.0 access
+	// token in OptionAuthAccessToken. The driver sends the token as it is and
+	// never refreshes it.
+	OptionValueAuthTypeAccessToken = "access_token"
 	// WithAppDefaultCredentials instructs the driver to authenticate using
 	// Application Default Credentials (ADC).
 	OptionValueAuthTypeAppDefaultCredentials = "app_default_credentials"
@@ -74,6 +80,9 @@ const (
 	OptionAuthClientSecret = "bigquery.auth.client_secret"
 	OptionAuthRefreshToken = "bigquery.auth.refresh_token"
 	OptionAuthQuotaProject = "bigquery.auth.quota_project"
+	// OptionAuthAccessToken is the OAuth 2.0 access token that
+	// OptionValueAuthTypeAccessToken sends. Any other auth type refuses it.
+	OptionAuthAccessToken = "bigquery.auth.access_token"
 
 	// TODO (harry): migrate the options with prefix "adbc.bigquery.sql" to use the newer format
 	// TODO (harry): add the old option values to optionRemapping map for backward-compatibility
@@ -128,6 +137,20 @@ const (
 	// "projects/<project>/locations/<location>/reservations/<reservation>".
 	// When set, the query job is submitted under the specified reservation.
 	OptionQueryReservation = "bigquery.query.reservation"
+
+	OptionQueryPartitionsMaxStreams          = "bigquery.query.partitions.max_streams"
+	OptionQueryPartitionsTargetRowsPerStream = "bigquery.query.partitions.target_rows_per_stream"
+
+	OptionQueryJobCreationMode = "bigquery.query.job_creation_mode"
+	JobCreationModeRequired    = "required"
+	JobCreationModeOptional    = "optional"
+
+	OptionQueryResultsFormat                              = "bigquery.query.results_format"
+	ResultsFormatArrow                                    = "arrow"
+	ResultsFormatStructEncoding                           = "struct_encoding"
+	OptionQueryArrowSerializationOptionsBufferCompression = "bigquery.query.arrow_serialization_options.buffer_compression"
+	ResultsCompressionLz4                                 = "lz4"
+	ResultsCompressionZstd                                = "zstd"
 
 	OptionQueryResultBufferSize    = "bigquery.query.result_buffer_size"
 	OptionQueryPrefetchConcurrency = "bigquery.query.prefetch_concurrency"
@@ -237,6 +260,7 @@ const (
 
 	defaultQueryResultBufferSize    = 200
 	defaultQueryPrefetchConcurrency = 10
+	defaultGetObjectsConcurrency    = -1
 
 	AccessTokenEndpoint   = "https://accounts.google.com/o/oauth2/token"
 	AccessTokenServerName = "google.com"
@@ -262,6 +286,11 @@ const (
 	// given duration (e.g. "3600s").
 	OptionImpersonateLifetime = "bigquery.impersonate.lifetime"
 
+	// OptionImpersonateSubject instructs the driver to impersonate the given
+	// user through domain-wide delegation of the target principal. It needs
+	// OptionImpersonateTargetPrincipal.
+	OptionImpersonateSubject = "bigquery.impersonate.subject"
+
 	// OptionBulkIngestMethod specifies the bulk ingest implementation to use.
 	// Default is "load" (Parquet + LoaderFrom). "storage_write" uses Storage Write API.
 	OptionBulkIngestMethod                  = "bigquery.bulk_ingest.method"
@@ -275,6 +304,19 @@ const (
 	OptionValueCompressionLZ4   = "lz4"
 	OptionValueCompressionZSTD  = "zstd"
 
+	OptionCustomUserAgent = "bigquery.user_agent"
+
+	// OptionSkipHiddenDatasets makes GetObjects leave out hidden datasets: those
+	// whose name starts with an underscore, including the datasets that hold
+	// cached query results. Default: false.
+	OptionSkipHiddenDatasets = "bigquery.skip_hidden_datasets"
+	// OptionSkipQueryResultTables makes GetObjects leave out the tables of
+	// cached query results: tables whose name starts with "anon" in the hidden
+	// datasets BigQuery names "_" and 40 hex digits. The driver skips them
+	// without getting their metadata. Tables in a user's hidden datasets are
+	// kept. Default: false.
+	OptionSkipQueryResultTables = "bigquery.skip_query_result_tables"
+
 	// OptionGetObjectsSkipTableMetadata, when true, makes GetObjects at
 	// ObjectDepthTables enumerate tables with tables.list alone instead of
 	// issuing an additional tables.get per table. table_type is taken from the
@@ -282,10 +324,12 @@ const (
 	// columns are unaffected. Default is false.
 	OptionGetObjectsSkipTableMetadata = "bigquery.get_objects.skip_table_metadata"
 
-	// OptionGetObjectsDisableWildcards, when true, makes GetObjects perform 
+	// OptionGetObjectsDisableWildcards, when true, makes GetObjects perform
 	// an exact match lookup against the provided filters instead of trying to use
 	// regex wildcards.
 	OptionGetObjectsDisableWildcards = "bigquery.get_objects.disable_wildcards"
+
+	OptionGetObjectsConcurrency = "bigquery.connection.get_objects.concurrency"
 )
 
 var (
@@ -369,10 +413,12 @@ type driverImpl struct {
 func NewDriver(alloc memory.Allocator) driverbase.Driver {
 	info := driverbase.DefaultDriverInfo("BigQuery")
 	info.MustRegister(map[adbc.InfoCode]any{
-		adbc.InfoDriverName:      "ADBC Driver Foundry Driver for BigQuery",
-		adbc.InfoVendorSql:       true,
-		adbc.InfoVendorSubstrait: false,
-		adbc.InfoVendorVersion:   infoVendorVersion,
+		adbc.InfoCode(flightsql.SqlInfoSchemaTerm):  "Dataset",
+		adbc.InfoCode(flightsql.SqlInfoCatalogTerm): "Project",
+		adbc.InfoDriverName:                         "ADBC Driver Foundry Driver for BigQuery",
+		adbc.InfoVendorSql:                          true,
+		adbc.InfoVendorSubstrait:                    false,
+		adbc.InfoVendorVersion:                      infoVendorVersion,
 	})
 	return driverbase.NewDriver(&driverImpl{
 		DriverImplBase: driverbase.NewDriverImplBase(info, alloc),
@@ -380,13 +426,14 @@ func NewDriver(alloc memory.Allocator) driverbase.Driver {
 }
 
 func (d *driverImpl) NewDatabaseWithContext(ctx context.Context, opts map[string]string) (adbc.DatabaseWithContext, error) {
-	dbBase, err := driverbase.NewDatabaseImplBase(ctx, &d.DriverImplBase)
+	dbBase, err := driverbase.NewDatabaseImplBase(ctx, &d.DriverImplBase, driverbase.TracingOptions{})
 	if err != nil {
 		return nil, err
 	}
 	db := &databaseImpl{
 		DatabaseImplBase: dbBase,
 		authType:         OptionValueAuthTypeDefault,
+		queryDefaults:    newQueryDefaults(),
 	}
 	if err := db.SetOptions(ctx, opts); err != nil {
 		return nil, err
@@ -409,6 +456,12 @@ func stringToTable(cnxn *connectionImpl, value string) (*bigquery.Table, error) 
 			parts[0] = value[:colon+dot]
 		}
 	}
+	if slices.Contains(parts, "") {
+		return nil, adbc.Error{
+			Code: adbc.StatusInvalidArgument,
+			Msg:  fmt.Sprintf("[bq] invalid table reference format, expected `[[ProjectId.][Catalog.]DatasetId.]TableId`, got: `%s`", value),
+		}
+	}
 	projectID, datasetID := cnxn.catalog, cnxn.dbSchema
 	var tableID string
 	switch len(parts) {
@@ -421,10 +474,14 @@ func stringToTable(cnxn *connectionImpl, value string) (*bigquery.Table, error) 
 		projectID = parts[0]
 		datasetID = parts[1]
 		tableID = parts[2]
+	case 4:
+		projectID = parts[0]
+		datasetID = parts[1] + "." + parts[2]
+		tableID = parts[3]
 	default:
 		return nil, adbc.Error{
 			Code: adbc.StatusInvalidArgument,
-			Msg:  fmt.Sprintf("[bq] invalid table reference format, expected `[[ProjectId.]DatasetId.]TableId`, got: `%s`", value),
+			Msg:  fmt.Sprintf("[bq] invalid table reference format, expected `[[ProjectId.][Catalog.]DatasetId.]TableId`, got: `%s`", value),
 		}
 	}
 	return cnxn.table(projectID, datasetID, tableID), nil
@@ -475,6 +532,18 @@ func tableToString(value *bigquery.Table) string {
 	} else {
 		return fmt.Sprintf("%s.%s.%s", value.ProjectID, value.DatasetID, value.TableID)
 	}
+}
+
+func stringToCustomUserAgent(value string) string {
+	version := driverbase.DriverVersion()
+	if version == "" || version == driverbase.UnknownVersion {
+		version = "unknown"
+	}
+	driverUserAgent := fmt.Sprintf("Google-BigQuery-ADBC-Go/%s", version)
+	if value != "" {
+		driverUserAgent = fmt.Sprintf("%s %s", driverUserAgent, value)
+	}
+	return driverUserAgent
 }
 
 // ErrorDetailJobErrorReason is the error reason of a query job that BigQuery
